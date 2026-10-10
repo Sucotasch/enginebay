@@ -277,6 +277,15 @@ source .venv/Scripts/activate
 python scripts/smoke_test.py
 ```
 
+## Git workflow rule (user-mandated, 2026-10-10)
+
+**Commits and pushes happen ONLY on an explicit user command.** Finishing a
+task does NOT include committing it: make the changes, run the tests, then
+PROPOSE the commit (with the ready message) and WAIT for the user's
+confirmation. Same for pushes. (Established after the assistant committed and
+pushed several steps without asking; the user accepted those particular
+commits, but the process rule is now explicit.)
+
 ## Git push from this workspace (working method)
 
 Plain `git push` fails in this sandbox: `credential.helper=manager` tries to
@@ -315,6 +324,18 @@ To build (see `build-ikllama.bat`):
 6. The launcher's "Check Updates" on this engine shows build instructions (manual_build flag); it does NOT query GitHub releases.
 
 To add a new engine: extend the `ENGINES` dict in `launcher.py` with `label`, `repo`, `api`, `versions_dir`, a `classify(asset_name) -> (kind, cuda)` parser (or `classify: None` + `manual_build: True` for source-built engines), and `default_params`. The GUI dropdown, update checker, and version download all read from this registry.
+
+**Engine-candidate principle (user-reminded 2026-10-10): EngineBay is a MULTI-ENGINE
+shell, not a llama.cpp launcher.** The registry is the extension point, and "not
+llama.cpp-shaped" is NOT a disqualifier. A candidate enters when it can be evaluated
+on three criteria only: (a) Windows availability — shipped binaries, or buildable
+with our MSVC+CUDA toolchain (ik_llama precedent); (b) it adds a capability the
+current engines lack (new quant family, new serving model, new API surface); (c) it
+is manageable by the launcher (versions dir + DLL diagnostics + presets still apply).
+Standing candidates kept warm in `scripts/_research_repos/REVIEW.md`: vllm.cpp
+(§10 — EXL3 quants, radix prefix caching; waiting on Windows), Strata (§7 — would
+need stability + Windows + multi-model). Never reject a candidate for being "a
+different engine class" — reject it for failing (a)-(c) today, and say which.
 
 To use BeeLlama:
 1. In the GUI, set the **Engine** dropdown to "BeeLlama.cpp (fork)".

@@ -466,3 +466,60 @@ half of the thecodacus fork until P0/P1 are settled (issues disabled, zero relea
   the CPU". There is no opposite direction; the same `N` transfers between engines.
 - **`GGML_CUDA_REGISTER_HOST` is not a fork feature** — it is in upstream master and in
   our local beellama build (see §3).
+
+## 10. Revisit: localai-org/vllm.cpp (2026-10-10 — checked after the user asked to re-look)
+
+**What it is:** a C++ 1:1 port of vLLM by the LocalAI team — "Same tokens as vLLM. Same
+throughput. 140x less to install" — continuous batching, paged KV, RadixAttention
+prefix caching, cache-aware scheduling, 44 registered architectures, CUDA/CPU/Metal/
+Vulkan, **one 66 MiB binary, no Python**. **GGUF-native** (loads GGUF quants directly,
+incl. IQ2_XS/IQ4_XS, plus EXL3 checkpoints) — so it does NOT change the safetensors/
+ComfyUI verdict above. Very disciplined for a pre-0.1 project: versioned C ABI
+(`VLLM_ABI_VERSION`), token-exact parity harness vs vLLM, ADR-style `record(...)`
+commits, per-benchmark methodology docs.
+
+**State (2026-10-10):** created 2026-07-02, 448★, 378 open issues (many are the
+project's own R&D lanes, not user bugs). Last release **v0.0.2 on 2026-08-11**, with
+**100+ commits since** — i.e. two months of unreleased churn; the README itself warns
+"Under heavy development… expect breakage if you track main". Recent work: their
+`kolibri1` decode experiments (in-process NUMA interleave +18.6% decode), Tenstorrent
+backend porting, sanitizer lanes, per-model fixes.
+
+**The blocker for us — Windows is under construction, not abandoned (refined by the
+issue timeline):**
+- v0.0.2 assets: Linux x86_64/aarch64 (CPU/CUDA-fat/Vulkan/musl) + macOS arm64
+  (Metal, Metal+MLX). **Zero Windows binaries shipped yet.**
+- **Infrastructure is ready and intentional:** `scripts/build-windows-release.ps1`
+  exists; the release tooling runs a **Windows POSIX audit** (#3380, closed 2026-10-03);
+  `ci.yml` carries a Windows lane (issues are filed FROM its failures).
+- **Compile health is being actively fixed, weekly:** #3246 (MSVC C4244, gemma3 —
+  closed 2026-09-20), #3308 (clang `-Werror,-Wnull-conversion` on Windows — closed),
+  #3394 (MSVC C4267 `size_t` discipline — closed 2026-10-04). The MSVC build gets
+  closer every week.
+- **Runtime is parked:** #3151 (the **OpenAI API server test crashes with
+  STATUS_ACCESS_VIOLATION** on the Windows CI lane) was self-filed 2026-09-12 and has
+  had **zero updates since** — a queued CI-failure lane, not active work. Same for the
+  early bring-up tails #1475/#1478/#1479/#1480 (CUDA pragmas, POSIX in tests — filed
+  2026-08-20, untouched since).
+- Net: the author (LocalAI team — "runs anywhere" is their brand) is deliberately
+  building toward Windows binaries; current focus is breadth (backends, models,
+  kolibri1 decode work), with Windows runtime debugging queued, not dropped.
+
+**Does it solve anything we lack?** No:
+- GGUF-only → no change to the safetensors/ComfyUI conclusion (§"txt_encoder").
+- Continuous batching targets multi-user throughput; our single-user 16 GB card has
+  no VRAM for concurrent slots (15 GB models, ~1 GB free). Paged-KV CPU-offload
+  tiers exist in tests, but every offloaded page costs PCIe per token — the same
+  trade our VRAM-edge law already prices.
+- Prefix caching (RadixAttention): llama.cpp's prompt cache already gives us
+  ~30× on repeated agent requests (measured, in README).
+- Genuinely interesting future option: **EXL3 checkpoints for Qwen3.8-27B + DFlash2
+  draft** (their Sept news) — our flagship model in a different quant family — but
+  that path is CUDA-only, new, and Windows-blocked like the rest.
+
+**Verdict: MONITOR (unchanged).** The reason we postponed (unstable, fast-moving) is
+still true and now measurable: no release for 2 months while 100+ commits pile up.
+Revisit triggers, all concrete: (a) a release ≥ v0.0.3 whose RELEASE_INDEX includes
+Windows assets; (b) the Windows CI lanes green (#3151 server test passing); (c) EXL3
+Qwen3.8-27B validated on Windows CUDA. Our local clone: `vllm_research/` @ af9171a
+(2026-08-30), gitignored.
