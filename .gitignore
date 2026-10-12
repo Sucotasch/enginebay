@@ -28,6 +28,8 @@ vram_records.json
 
 scripts/_libtest_tmp/
 scripts/_cfgtest_tmp/
+scripts/_puretest_tmp/
+scripts/_tmp_archive_test/
 .agents/
 
 # Repo-review raw material (downloaded third-party READMEs/issues/wikis, ~1.2 MB).

@@ -75,7 +75,13 @@ def _verify_model(model: str, api_key: str, timeout: int = 25) -> bool:
     try:
         from curl_cffi import requests
     except ImportError:
-        return True  # no verifier → assume available
+        # Unreachable via verify_models(), which bails out before calling here —
+        # and "assume available" is the wrong default for a filter whose job is
+        # to drop models that are not actually served.
+        raise RuntimeError(
+            "curl_cffi is required for verification — pip install curl_cffi "
+            "(or rerun with --no-verify)"
+        )
 
     body = {
         "model": model,
@@ -140,6 +146,12 @@ def upsert_opencode_free(content: str, models: list[str]) -> tuple[str, bool]:
     """Insert or update the opencode_free block in settings.yaml text.
 
     Returns (new_content, changed). Only the opencode_free block is touched.
+
+    Block-boundary rule, shared with launcher.py::_dsh_upsert_local_llama:
+    same regex and marker, but deliberately different failure semantics — this
+    one raises on a missing marker (a silent no-op would hide a broken
+    settings.yaml), the launcher returns (content, False) instead. Keep the two
+    regexes in sync by hand.
     """
     block = _build_block(models)
 
@@ -161,12 +173,23 @@ def upsert_opencode_free(content: str, models: list[str]) -> tuple[str, bool]:
 
 
 def validate_yaml(text: str) -> None:
-    """Raise if the text is not parseable YAML (guards against corrupting DSH)."""
+    """Raise unless the text is parseable YAML (guards against corrupting DSH).
+
+    PyYAML missing is a hard error, not a skip: the documented guarantee is
+    "always validates before writing", and silently dropping it means this
+    script could truncate a user-owned settings.yaml on a machine without the
+    dependency.
+    """
     try:
         import yaml
     except ImportError:
-        return  # pyyaml absent → skip validation, caller should have it
-    yaml.safe_load(text)
+        raise RuntimeError(
+            "PyYAML is required to edit settings.yaml safely — pip install pyyaml"
+        )
+    try:
+        yaml.safe_load(text)
+    except yaml.YAMLError as e:
+        raise RuntimeError(f"refusing to write invalid YAML: {e}") from e
 
 
 def main() -> int:
@@ -212,7 +235,11 @@ def main() -> int:
         args.settings.name + f".pre-opencode-{datetime.now():%Y%m%d-%H%M%S}"
     )
     shutil.copy2(args.settings, backup)
-    args.settings.write_text(new_content, encoding="utf-8")
+    # Sibling temp file + os.replace: atomic on Windows, so a crash mid-write
+    # cannot leave the user's settings.yaml truncated.
+    tmp = args.settings.with_name(args.settings.name + ".tmp")
+    tmp.write_text(new_content, encoding="utf-8")
+    os.replace(tmp, args.settings)
     print(f"[opencode] backup: {backup}")
     print(f"[opencode] wrote {PROVIDER_NAME} block with {len(models)} models.")
     return 0

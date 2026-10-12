@@ -60,25 +60,46 @@ if 'self.preset_combo.setToolTip(self._preset_tooltip(name))' not in src:
     failures.append("selected-preset tooltip not synced to the closed combo")
 
 # ── 5: live offscreen window ───────────────────────────────────────────
+# ISOLATION (Audit.md N-03). Selecting a preset assigns the port field, and the
+# launcher's port hook rewrites the LIVE client configs: this test used to
+# repoint ~/.hermes/config.yaml from 8888 to 8080 on every run, with no backup
+# (measured 2026-10-13). Patch the three module-level paths to a scratch file /
+# None BEFORE constructing the window, and restore them in `finally`.
 from PyQt6.QtWidgets import QApplication  # noqa: E402
 import launcher  # noqa: E402
 
 app = QApplication.instance() or QApplication([])
-win = launcher.LLMLauncher()
-n = win.preset_combo.count()
-# +1 for the "(none)" item
-if n != len(presets) + 1:
-    failures.append(f"combo has {n} items, expected {len(presets) + 1}")
-empty = [win.preset_combo.itemText(i)
-         for i in range(1, n)
-         if not (win.preset_combo.itemData(i, launcher.Qt.ItemDataRole.ToolTipRole) or "").strip()]
-if empty:
-    failures.append(f"rows without tooltip: {empty}")
-# select a real preset -> the closed combo must show its note too
-win.preset_combo.setCurrentText("Qwen3.8-27B (ik_llama pure)")
-if "35.9" not in (win.preset_combo.toolTip() or ""):
-    failures.append("closed-combo tooltip missing after selection")
-win.close()
+
+scratch_dir = REPO / "scripts" / "_cfgtest_tmp"
+scratch_dir.mkdir(exist_ok=True)
+scratch = scratch_dir / "launcher_config.json"
+real_paths = (launcher.CONFIG_FILE, launcher.HERMES_CONFIG, launcher.DSH_SETTINGS)
+launcher.CONFIG_FILE = scratch
+launcher.HERMES_CONFIG = None      # _ensure_provider / _on_port_changed become no-ops
+launcher.DSH_SETTINGS = None
+try:
+    win = launcher.LLMLauncher()
+    n = win.preset_combo.count()
+    # +1 for the "(none)" item
+    if n != len(presets) + 1:
+        failures.append(f"combo has {n} items, expected {len(presets) + 1}")
+    empty = [win.preset_combo.itemText(i)
+             for i in range(1, n)
+             if not (win.preset_combo.itemData(i, launcher.Qt.ItemDataRole.ToolTipRole) or "").strip()]
+    if empty:
+        failures.append(f"rows without tooltip: {empty}")
+    # select a real preset -> the closed combo must show its note too
+    win.preset_combo.setCurrentText("Qwen3.8-27B (ik_llama pure)")
+    if "35.9" not in (win.preset_combo.toolTip() or ""):
+        failures.append("closed-combo tooltip missing after selection")
+    win.close()
+finally:
+    (launcher.CONFIG_FILE, launcher.HERMES_CONFIG, launcher.DSH_SETTINGS) = real_paths
+    try:
+        scratch.unlink(missing_ok=True)
+        scratch_dir.rmdir()
+    except OSError:
+        pass
 
 if failures:
     print("FAIL:")

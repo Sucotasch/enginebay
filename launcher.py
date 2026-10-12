@@ -11,21 +11,20 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 import urllib.error
 import urllib.request
 import zipfile
-import io
 import shlex
 from collections import defaultdict
 from pathlib import Path
 
 from PyQt6.QtCore import Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QPalette, QColor, QFont, QIcon
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QGroupBox, QLineEdit, QPushButton, QLabel, QComboBox,
-    QTextEdit, QListWidget, QCheckBox, QFileDialog, QMessageBox,
-    QInputDialog, QSizePolicy, QScrollArea, QFrame, QDialog, QMenu,
+    QTextEdit, QListWidget, QListWidgetItem, QCheckBox, QFileDialog,
+    QMessageBox, QInputDialog, QDialog, QMenu,
 )
 
 # --- Paths ---
@@ -43,11 +42,11 @@ except Exception:
 
 # --- Auto-discover Hermes ---
 def find_hermes_home() -> Path | None:
-    candidates = [
-        Path.home() / ".hermes",
-        Path(os.environ.get("APPDATA", "")) / "hermes",
-        Path(os.environ.get("LOCALAPPDATA", "")) / "hermes",
-    ]
+    candidates = [Path.home() / ".hermes"]
+    for var in ("APPDATA", "LOCALAPPDATA"):
+        base = os.environ.get(var)
+        if base:            # unset/empty → skip: Path("") is ".", i.e. the CWD
+            candidates.append(Path(base) / "hermes")
     for p in candidates:
         if p.exists() and (p / "config.yaml").exists():
             return p
@@ -71,6 +70,12 @@ def _dsh_upsert_local_llama(content: str, host: str, port: str) -> tuple[str, bo
 
     Returns (new_content, created). Only the local_llama block is touched —
     all other providers and top-level keys stay byte-identical.
+
+    Block-boundary rule, shared with scripts/update_opencode_models.py:
+    upsert_opencode_free(). Same regex, same marker, but deliberately different
+    failure semantics — it raises on a missing marker, this one returns
+    (content, False) because the launcher must never crash on a user's file.
+    Keep the two regexes in sync by hand.
     """
     # Update path: block exists → rewrite its baseURL port only.
     block_re = re.compile(r"(    local_llama:.*?)(?=\n    \S|\n  \S|\Z)", re.DOTALL)
@@ -97,17 +102,78 @@ def _dsh_upsert_local_llama(content: str, host: str, port: str) -> tuple[str, bo
     return content.replace(marker, marker + block, 1), True
 
 
+# ── Writing user-owned YAML configs (Hermes / DSH) ───────────────────────
+# Two rules, both learned from real corruption (Audit.md N-02, F-02):
+#   1. anchor insertions at a TOP-LEVEL key — a bare str.replace() also hits
+#      `fallback_providers:` and comment text, injecting the block repeatedly;
+#   2. never write a user's file without a timestamped backup and a check that
+#      the result is still parseable.
+_BACKED_UP_FILES: set[str] = set()
+
+
+def _insert_after_top_level_key(content: str, key: str, block: str) -> str | None:
+    """Insert `block` right after the top-level `key:` line.
+
+    Returns None when the key is absent. Anchored with ^ and count-bounded by
+    construction, so `fallback_providers:` and "Supported providers:" comments
+    can never be matched (they are not at the start of a line as `key:`).
+    """
+    m = re.search(rf"(?m)^{re.escape(key)}:[ \t]*\r?\n", content)
+    return None if m is None else content[:m.end()] + block + content[m.end():]
+
+
+def _yaml_ok(text: str) -> bool | None:
+    """True/False when PyYAML is importable, None when it is not.
+
+    PyYAML stays an optional dependency on purpose: the launcher's runtime
+    requirement is PyQt6 only (pyproject.toml). A missing PyYAML degrades to the
+    structural guarantees of the callers instead of blocking the write.
+    """
+    try:
+        import yaml
+    except ImportError:
+        return None
+    try:
+        yaml.safe_load(text)
+    except Exception:
+        return False
+    return True
+
+
+def _backup_user_file(path: Path) -> Path | None:
+    """Copy `path` to <name>.pre-enginebay-<ts> once per session, before writing."""
+    key = str(path)
+    if key in _BACKED_UP_FILES or not path.exists():
+        return None
+    try:
+        backup = path.with_name(path.name + time.strftime(".pre-enginebay-%Y%m%d-%H%M%S"))
+        shutil.copy2(path, backup)
+    except Exception:
+        return None
+    _BACKED_UP_FILES.add(key)
+    return backup
+
+
 # Flags that take a file path as their next argument. Presets may store these
 # as project-relative paths (e.g. "configs/qwen3.8_sharp_chat_template.jinja");
 # the launcher resolves them against SCRIPT_DIR so no machine-specific absolute
 # path ever ships in a preset.
+# Only flags that actually exist in the shipped engines belong here: a relative
+# path after a missing flag is never absolutised and the server resolves it
+# against its own CWD (Audit.md N-06). Presence was verified against the
+# llama-server.exe of ik_llama 15dddc6, upstream b11541 and beellama v0.4.5.
 _PATH_ARG_FLAGS = {
     "--chat-template-file",
     "--mmproj",
     "--lookup-cache-static",
     "--lookup-cache-dynamic",
     "--prompt-cache",
-    "--prompt-cache-file",
+    "--grammar-file",
+    "--lora",
+    "--lora-scaled",
+    "--model-draft",
+    "--control-vector",
+    "--control-vector-scaled",
 }
 
 
@@ -429,11 +495,15 @@ def save_vram_record(key: str, mb: int, meta: dict):
         pass
 
 
+def _ctx_from_params(params: str) -> str:
+    """Context size from a params string, or '?' when absent."""
+    m = re.search(r"(?:^|\s)(?:-c|--ctx-size)\s+(\d+)", params)
+    return m.group(1) if m else "?"
+
+
 def vram_need_key(model: str, engine_id: str, params: str) -> str:
     """Stable key: engine|basename|ctx (ctx matters a lot for KV VRAM)."""
-    m = re.search(r"(?:^|\s)(?:-c|--ctx-size)\s+(\d+)", params)
-    ctx = m.group(1) if m else "?"
-    return f"{engine_id}|{os.path.basename(model)}|c{ctx}"
+    return f"{engine_id}|{os.path.basename(model)}|c{_ctx_from_params(params)}"
 
 
 def estimate_need_mb(model_path: str) -> int:
@@ -448,6 +518,23 @@ def estimate_need_mb(model_path: str) -> int:
         return gguf_mb + VRAM_BUF_EST_MB
     except Exception:
         return 0
+
+
+def plausible_vram_delta(used_mb: int, model_path: str) -> bool:
+    """Sanity bounds for a measured load delta (baseline → post-load).
+
+    Another process can allocate or free VRAM inside that window, and the result
+    is written to vram_records.json permanently — where a *measured* value is
+    what makes the guard show its red modal on every later launch of that model
+    (Audit.md F-09). A delta larger than 3x the weights + 8 GB is not a load.
+    """
+    if used_mb < 64:
+        return False
+    try:
+        weights_mb = os.path.getsize(model_path) // (1024 * 1024)
+    except OSError:
+        return True  # unknown file size: only the floor applies
+    return used_mb <= weights_mb * 3 + 8192
 
 
 # ── Model library (GGUF discovery under a user-chosen root) ──────────────
@@ -506,6 +593,21 @@ def library_root_from_cfg(cfg: dict) -> str | None:
     return None
 
 
+def _norm_path(p) -> str:
+    """Case- and separator-normalised absolute form for path comparisons."""
+    return os.path.normcase(os.path.abspath(str(p)))
+
+
+def _under(path, root) -> bool:
+    """True when `path` lives inside `root`, whatever the separator style.
+
+    QFileDialog returns 'G:/Ai' while the scan cache stores 'G:\\Ai\\...' — the
+    cache check used a raw startswith() and therefore never matched, so every
+    Library open re-scanned and re-read all headers (Audit.md F-05).
+    """
+    return Path(_norm_path(path)).is_relative_to(Path(_norm_path(root)))
+
+
 def load_library_cache(cfg: dict) -> dict:
     lib = cfg.get("library")
     return lib if isinstance(lib, dict) else {}
@@ -547,23 +649,38 @@ def library_entry_need_mb(entry: dict, records: dict, lib: dict | None = None,
     if best:
         return best
     size_mb = entry.get("size", 0) // (1024 * 1024)
-    return size_mb + _dense_overhead_mb(records, lib)
+    arch = (entry.get("meta") or {}).get("arch")
+    return size_mb + _dense_overhead_mb(records, lib, str(arch) if arch else None)
 
 
-def _dense_overhead_mb(records: dict, lib: dict | None = None) -> int:
+def _dense_overhead_mb(records: dict, lib: dict | None = None,
+                       arch: str | None = None) -> int:
     """KV+compute overhead, calibrated from measured records:
     overhead = recorded footprint − file size, averaged over records whose
     file size is known (from the library cache, matched by basename).
     Measured example on this box: 15420 MB footprint − 13824 MB file =
-    1596 MB for 96K ctx q4_0 KV (24-27B class). No records → flat buffer."""
+    1596 MB for 96K ctx q4_0 KV (24-27B class). No records → flat buffer.
+
+    Records of the same architecture are preferred when they exist (the spread
+    across this box's three dense records is already 1.8x), but the global
+    average stays the fallback, so no model can get a *worse* estimate than
+    before. MoE records never enter either pool: their file exceeds their
+    footprint, which is exactly what excludes them.
+    """
     if not records:
         return VRAM_BUF_EST_MB
     sizes: dict[str, int] = {}
+    archs: dict[str, str] = {}
     if lib:
         for p, v in lib.items():
             if isinstance(v, dict):
-                sizes[os.path.basename(p).lower()] = v.get("size", 0) // (1024 * 1024)
-    overs = []
+                base = os.path.basename(p).lower()
+                sizes[base] = v.get("size", 0) // (1024 * 1024)
+                a = (v.get("meta") or {}).get("arch")
+                if a:
+                    archs[base] = str(a)
+    overs: list[int] = []
+    same_arch: list[int] = []
     for key, rec in records.items():
         parts = key.split("|")
         if len(parts) != 3 or not isinstance(rec, dict):
@@ -572,11 +689,16 @@ def _dense_overhead_mb(records: dict, lib: dict | None = None) -> int:
         if not fmb:
             continue
         mb = rec.get("mb", 0)
+        # Only footprints larger than the file are a KV+compute overhead; a MoE
+        # model's file is bigger than its footprint and is excluded here.
         if mb > fmb:
             overs.append(mb - fmb)
-    if not overs:
+            if arch and archs.get(parts[1].lower()) == arch:
+                same_arch.append(mb - fmb)
+    chosen = same_arch or overs
+    if not chosen:
         return VRAM_BUF_EST_MB
-    return int(sum(overs) / len(overs))
+    return int(sum(chosen) / len(chosen))
 
 
 # --- Dark theme stylesheet ---
@@ -801,6 +923,11 @@ class ModelLibraryDialog(QDialog):
         lay.addLayout(btns)
 
         self._entries: list[dict] = []
+        self._visible: list[dict] = []      # what the widget actually shows (F-01)
+        self._scan_cache: dict[str, dict] | None = None   # per-open caches (F-05)
+        self._library_cache: dict | None = None
+        self._snapshot: dict | None = None
+        self._snapshot_taken = False
         self._refresh_root_label()
         self._load_or_ask_root(first=True)
 
@@ -810,8 +937,8 @@ class ModelLibraryDialog(QDialog):
         """Cache entries still present on disk (size/mtime drift → stale meta
         is kept but the entry stays; vanished files are dropped) + unindexed
         on-disk files, all sorted by name."""
-        cache = load_library_cache(self.cfg)
-        by_path = {e.get("path"): e for e in scan_library(Path(self.root))}
+        cache = self._cached_library()
+        by_path = dict(self._cached_scan())      # copy: entries are popped below
         out: list[dict] = []
         for path, cached in cache.items():
             disk = by_path.pop(path, None)
@@ -830,12 +957,38 @@ class ModelLibraryDialog(QDialog):
         out.sort(key=lambda e: os.path.basename(e["path"]).lower())
         return out
 
+    def _cached_scan(self) -> dict[str, dict]:
+        """The rglob walk, done once per dialog open instead of per keystroke."""
+        if self._scan_cache is None:
+            self._scan_cache = {e.get("path"): e for e in scan_library(Path(self.root))}
+        return self._scan_cache
+
+    def _cached_library(self) -> dict:
+        """The cfg library cache, read once per dialog open."""
+        if self._library_cache is None:
+            self._library_cache = load_library_cache(self.cfg)
+        return self._library_cache
+
+    def _invalidate(self):
+        """Drop the per-open caches (root changed, or an explicit Rescan)."""
+        self._scan_cache = None
+        self._library_cache = None
+        self._snapshot = None
+        self._snapshot_taken = False
+
     def _current_snapshot(self):
-        if diag is not None:
-            snap = diag.vram_snapshot()
-            if snap.get("ok"):
-                return snap
-        return None
+        """VRAM numbers for the fit dots — queried at most once per dialog open.
+
+        A PDH + DXGI snapshot per keystroke was the other half of F-05: 0.06 s
+        warm / 0.91 s cold, on every character typed into the filter box.
+        """
+        if not self._snapshot_taken:
+            self._snapshot_taken = True
+            if diag is not None:
+                snap = diag.vram_snapshot()
+                if snap.get("ok"):
+                    self._snapshot = snap
+        return self._snapshot
 
     def _refill(self):
         self._entries = self._visible_entries()
@@ -851,10 +1004,15 @@ class ModelLibraryDialog(QDialog):
         ceiling_mb = (total_mb - 600) if total_mb else free_mb
         needle = self.search_ed.text().strip().lower()
         self.list_w.clear()
+        # The widget shows a SUBSET of self._entries while filtering, so the rows
+        # and the data must be indexed by the SAME list (Audit.md F-01: with a
+        # filter active, clicking a row loaded a different model).
+        self._visible = []
         for e in self._entries:
             base = os.path.basename(e["path"])
             if needle and needle not in base.lower():
                 continue
+            self._visible.append(e)
             need = library_entry_need_mb(e, self.records, load_library_cache(self.cfg),
                                          path=e.get("path"))
             tags = library_tags(base)
@@ -903,10 +1061,18 @@ class ModelLibraryDialog(QDialog):
                 if first:
                     self.reject()
                 return
-            self.cfg["model_root"] = chosen[0]
+            # Normalise once, on the way in: QFileDialog returns 'G:/Ai' while
+            # the scan cache stores backslash paths (Audit.md F-05).
+            self.cfg["model_root"] = str(Path(chosen[0]).resolve())
             save_config(self.cfg)
+            self._invalidate()
         self._refresh_root_label()
         self._ensure_scan()
+        # _ensure_scan() only re-scans a cold/foreign cache, so the list must be
+        # built from the (now verified) cache here too. Previously the separator
+        # bug forced a rescan on every open, which called _refill() as a side
+        # effect — fixing F-05 exposed the missing call (empty dialog).
+        self._refill()
 
     def _change_root(self):
         dlg = QFileDialog(self, "Choose model library root", self.root or str(Path.home()))
@@ -916,8 +1082,9 @@ class ModelLibraryDialog(QDialog):
         chosen = dlg.selectedFiles()
         if not chosen:
             return
-        self.cfg["model_root"] = chosen[0]
+        self.cfg["model_root"] = str(Path(chosen[0]).resolve())
         save_config(self.cfg)
+        self._invalidate()
         self._refresh_root_label()
         self._ensure_scan()
         self._refill()
@@ -931,7 +1098,7 @@ class ModelLibraryDialog(QDialog):
             return
         lib = load_library_cache(self.cfg)
         indexed = sum(1 for path, v in lib.items()
-                      if v.get("meta") and str(path).startswith(self.root))
+                      if v.get("meta") and _under(path, self.root))
         if indexed == 0:
             self._rescan()
 
@@ -942,6 +1109,7 @@ class ModelLibraryDialog(QDialog):
     def _rescan(self):
         if not self.root:
             return
+        self._invalidate()
         self.meta_lbl.setText("Scanning...")
         QApplication.processEvents()
         entries = scan_library(Path(self.root))
@@ -955,13 +1123,17 @@ class ModelLibraryDialog(QDialog):
             lib[e["path"]] = {"size": e["size"], "mtime": e["mtime"], "meta": meta}
         self.cfg["library"] = lib
         save_config(self.cfg)
+        # Reuse this walk and this cache for the dialog's lifetime: re-walking on
+        # every keystroke was half of F-05.
+        self._scan_cache = {e["path"]: e for e in entries}
+        self._library_cache = lib
         self._refill()
 
     def _pick(self):
         row = self.list_w.currentRow()
-        if row < 0 or row >= len(self._entries):
+        if row < 0 or row >= len(self._visible):
             return
-        self.selected_path = self._entries[row]["path"]
+        self.selected_path = self._visible[row]["path"]
         self.accept()
 
 
@@ -1026,10 +1198,8 @@ class LLMLauncher(QMainWindow):
             self._log(f"Hermes provider found: {HERMES_HOME}")
             return
 
-        insert_marker = "providers:"
-        if insert_marker not in content:
-            self._log("providers section not found in config.yaml")
-            return
+        # No marker probing here: the insertion below is anchored at the
+        # top-level key and reports failure itself.
 
         provider_block = """\
   local-llama:
@@ -1038,20 +1208,26 @@ class LLMLauncher(QMainWindow):
     models:
     - Local Model"""
 
-        new_content = content.replace(
-            insert_marker,
-            insert_marker + "\n" + provider_block
-        )
+        new_content = _insert_after_top_level_key(content, "providers", provider_block)
+        if new_content is None:
+            self._log("providers section not found in config.yaml - not modified")
+            return
 
-        if "fallback_providers:" in new_content and "local-llama" not in new_content.split("fallback_providers:")[1].split("\n")[0]:
-            new_content = new_content.replace(
-                "fallback_providers:",
-                "fallback_providers:\n  - local-llama"
-            )
+        # Register the provider as a fallback too, once.
+        if "  - local-llama" not in new_content:
+            with_fallback = _insert_after_top_level_key(
+                new_content, "fallback_providers", "  - local-llama")
+            if with_fallback is not None:
+                new_content = with_fallback
 
+        if _yaml_ok(new_content) is False:
+            self._log(f"Refusing to write {HERMES_CONFIG}: result is not valid YAML")
+            return
+        backup = _backup_user_file(HERMES_CONFIG)
         try:
             HERMES_CONFIG.write_text(new_content, encoding="utf-8")
-            self._log(f"Provider local-llama added to {HERMES_CONFIG}")
+            self._log(f"Provider local-llama added to {HERMES_CONFIG}"
+                      + (f" (backup {backup.name})" if backup else ""))
         except Exception as e:
             self._log(f"Cannot write config: {e}")
 
@@ -1071,15 +1247,22 @@ class LLMLauncher(QMainWindow):
             self._log(f"Cannot read {DSH_SETTINGS}: {e}")
             return
         new_content, created = _dsh_upsert_local_llama(content, host, port)
-        if new_content != content:
-            try:
-                DSH_SETTINGS.write_text(new_content, encoding="utf-8")
-                if created:
-                    self._log(f"DSH: provider local_llama added ({host}:{port})")
-                else:
-                    self._log(f"DSH: local_llama port -> {port}")
-            except Exception as e:
-                self._log(f"Cannot write {DSH_SETTINGS}: {e}")
+        if new_content == content:
+            return
+        if _yaml_ok(new_content) is False:
+            self._log(f"Refusing to write {DSH_SETTINGS}: result is not valid YAML")
+            return
+        backup = _backup_user_file(DSH_SETTINGS)
+        try:
+            DSH_SETTINGS.write_text(new_content, encoding="utf-8")
+            if created:
+                self._log(f"DSH: provider local_llama added ({host}:{port})")
+            else:
+                self._log(f"DSH: local_llama port -> {port}")
+            if backup:
+                self._log(f"DSH: backup {backup.name}")
+        except Exception as e:
+            self._log(f"Cannot write {DSH_SETTINGS}: {e}")
 
     # ── UI ──────────────────────────────────────────────────────────
 
@@ -1315,7 +1498,10 @@ class LLMLauncher(QMainWindow):
         # ── Connect signals ──
         self.model_entry.textChanged.connect(self._update_preview)
         self.host_entry.textChanged.connect(self._update_preview)
-        self.port_entry.textChanged.connect(self._on_port_changed)
+        # Commit on focus-out/Enter only: the handler writes the USER'S client
+        # configs, and typing "8080" used to persist :8, :80 and :808 on the way
+        # (Audit.md F-02).
+        self.port_entry.editingFinished.connect(self._on_port_changed)
 
         self._refresh_versions_list()
         self._update_preview()
@@ -1399,6 +1585,10 @@ class LLMLauncher(QMainWindow):
             self.host_entry.setText(p["host"])
         if "port" in p:
             self.port_entry.setText(p["port"])
+        # Presets are how the user switches 8080 <-> 8888, and setText() does not
+        # emit editingFinished — without this explicit sync the clients would
+        # silently keep the old port (Audit.md F-02).
+        self._sync_client_ports()
         self._update_preview()
         self._log(f'Preset "{name}" loaded')
 
@@ -1705,10 +1895,16 @@ class LLMLauncher(QMainWindow):
             opener = urllib.request.build_opener(handler)
             self._log(f"Using configured proxy: {proxy}")
 
-        def fetch(url: str, label: str, expect_mb: float) -> bytes:
-            """Streamed download with live progress, retries, and honest
-            timeouts: 15 s to connect, 30 s max stall between reads.
-            Errors are RAISED to the caller — never a silent hang."""
+        def fetch(url: str, label: str, dest: Path) -> None:
+            """Streamed download to disk: live progress, 3 attempts, honest
+            timeouts (30 s per read, so a stalled connection raises).
+            Errors are RAISED to the caller — never a silent hang.
+
+            Streams into `dest` rather than accumulating chunks in RAM: the old
+            body built a list, joined it and wrapped the copy in BytesIO, so the
+            two-asset flow peaked at 3.0x the archive size while the docs called
+            it "streamed" (Audit.md F-06, measured on a 64 MiB asset).
+            """
             last_err = None
             for attempt in (1, 2, 3):
                 try:
@@ -1717,50 +1913,52 @@ class LLMLauncher(QMainWindow):
                         time.sleep(2 * attempt)
                     req = urllib.request.Request(url, headers={"User-Agent": "LLM-Launcher"})
                     open_fn = opener.open if opener else urllib.request.urlopen
-                    with open_fn(req, timeout=30) as resp:
+                    got = 0
+                    with open_fn(req, timeout=30) as resp, open(dest, "wb") as out:
                         total = int(resp.headers.get("Content-Length") or 0)
-                        chunks = []
-                        got = 0
-                        stall = 0
                         while True:
                             buf = resp.read(256 * 1024)
                             if not buf:
                                 break
-                            chunks.append(buf)
+                            out.write(buf)
                             got += len(buf)
-                            stall = 0
                             if total:
                                 self._set_progress_signal.emit(
                                     f"{label}: {got // (1024 * 1024)} / {total // (1024 * 1024)} MB")
                             else:
                                 self._set_progress_signal.emit(f"{label}: {got // (1024 * 1024)} MB")
-                        if total and got != total:
-                            raise IOError(f"truncated: {got} of {total} bytes")
-                        if got < 1024:
-                            raise IOError(f"suspiciously small ({got} bytes) — likely an error page")
-                        return b"".join(chunks)
+                    if total and got != total:
+                        raise IOError(f"truncated: {got} of {total} bytes")
+                    if got < 1024:
+                        raise IOError(f"suspiciously small ({got} bytes) — likely an error page")
+                    return
                 except Exception as e:
                     last_err = e
+                    dest.unlink(missing_ok=True)
             raise IOError(f"{label}: {last_err}")
 
         def worker():
+            dest = eng["versions_dir"] / dest_name
+            cudart_zip = eng["versions_dir"] / f"_{dest_name}-cudart.zip"
+            llama_zip = eng["versions_dir"] / f"_{dest_name}-bins.zip"
             try:
-                cudart_data = fetch(cudart_url, "downloading 1/2 (cudart)", 0)
-                llama_data = None
+                fetch(cudart_url, "downloading 1/2 (cudart)", cudart_zip)
                 if llama_url:
                     self._set_progress_signal.emit("downloading 2/2...")
-                    llama_data = fetch(llama_url, "downloading 2/2 (bins)", 0)
+                    fetch(llama_url, "downloading 2/2 (bins)", llama_zip)
 
                 self._set_progress_signal.emit("extracting...")
-
-                dest = eng["versions_dir"] / dest_name
                 dest.mkdir(parents=True, exist_ok=True)
 
-                with zipfile.ZipFile(io.BytesIO(cudart_data)) as zf:
+                # Extract from disk, one archive at a time. Python's zipfile
+                # strips '..', leading slashes and drive qualifiers from member
+                # names, so no path check is needed here (Audit.md F-07 was
+                # measured and is not exploitable on CPython).
+                with zipfile.ZipFile(cudart_zip) as zf:
                     zf.extractall(dest)
 
-                if llama_data:
-                    with zipfile.ZipFile(io.BytesIO(llama_data)) as zf:
+                if llama_url:
+                    with zipfile.ZipFile(llama_zip) as zf:
                         zf.extractall(dest)
 
                 self._log_signal.emit(f"\u2713 {dest_name} installed")
@@ -1769,7 +1967,10 @@ class LLMLauncher(QMainWindow):
                 self._log_signal.emit(f"Download error: {e}")
                 self._set_progress_signal.emit(f"download failed: {e}")
             finally:
-                pass
+                # Never leave archives next to the version folders: the versions
+                # list re-reads this directory.
+                cudart_zip.unlink(missing_ok=True)
+                llama_zip.unlink(missing_ok=True)
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -1906,6 +2107,7 @@ class LLMLauncher(QMainWindow):
         self.start_btn.setEnabled(False)
         self.stop_btn.setEnabled(True)
         self._set_status("loading")
+        self._set_health_monitoring(True)
 
         threading.Thread(target=self._read_output, daemon=True).start()
 
@@ -1943,8 +2145,14 @@ class LLMLauncher(QMainWindow):
         except Exception:
             return "ok", params
         free_mb = snap.get("free_mb")
-        if not free_mb:
-            return "ok", params  # can't measure → status quo
+        if free_mb is None:
+            return "ok", params  # genuinely unmeasurable (PDH/DXGI down)
+        if free_mb <= 0:
+            # A full GPU is a measurement, not a failure to measure: `not 0` used
+            # to send this straight to "ok, launch anyway" (Audit.md F-08). Zero
+            # falls through to the branches below, where a measured need gets the
+            # red modal and an estimate still only warns (AGENTS.md invariant).
+            free_mb = 0
 
         need_mb, measured = self._vram_need_mb(model, self._current_engine_id(), params)
         if not need_mb:
@@ -1972,7 +2180,7 @@ class LLMLauncher(QMainWindow):
             return "ok", params  # 🟢 green
 
         need_s, free_s = self._mb_str(need_mb), self._mb_str(free_mb)
-        approx = "" if measured else " (estimate — уточнится после первого запуска)"
+        approx = "" if measured else " (estimate — refined after the first launch)"
 
         if free_mb >= need_mb or not measured:
             # 🟡 yellow: fits under the reserve, or unmeasured (never block).
@@ -2203,14 +2411,16 @@ class LLMLauncher(QMainWindow):
         if not now:
             return
         used = now - self.vram_baseline_mb
-        if used < 64:  # suspicious: server died before load, or model in RAM
-            self._log(f"VRAM: model-load delta {used} MB — not recorded (too small)")
+        if not plausible_vram_delta(used, model):
+            # Too small = the server died before loading; too large = something
+            # else moved VRAM inside the window. Neither may become a permanent
+            # "measured" record (Audit.md F-09).
+            self._log(f"VRAM: implausible model-load delta {used} MB — not recorded")
             return
         key = vram_need_key(model, engine_id, params)
         save_vram_record(key, used, {
             "model": os.path.basename(model), "engine": engine_id,
-            "ctx": re.search(r"(?:^|\s)(?:-c|--ctx-size)\s+(\d+)", params).group(1)
-                  if re.search(r"(?:^|\s)(?:-c|--ctx-size)\s+(\d+)", params) else "?",
+            "ctx": _ctx_from_params(params),
         })
         self._log(f"VRAM: measured {used} MB for this model+ctx (saved for next time)")
 
@@ -2245,7 +2455,10 @@ class LLMLauncher(QMainWindow):
                     break  # taskkill itself failed (timeout etc.) — stop here
                 # Success, or the PID is already gone → nothing left to kill.
                 err = r.stderr.lower()
-                if r.returncode == 0 or b"not found" in err or "\u043d\u0435 \u043d\u0430\u0439\u0434\u0435\u043d".encode() in err:
+                # No locale-specific stderr match: taskkill writes OEM-codepage
+                # bytes, so this UTF-8 literal never matched on any locale
+                # (Audit.md F-14). returncode 0 plus the poll check below suffice.
+                if r.returncode == 0 or b"not found" in err:
                     break
                 try:
                     proc.poll()
@@ -2321,6 +2534,7 @@ class LLMLauncher(QMainWindow):
         self.start_btn.setEnabled(True)
         self.stop_btn.setEnabled(False)
         self._set_status("offline")
+        self._set_health_monitoring(False)
 
         # Early death with no "model loaded": typical 0xC0000135 (missing
         # DLL) — silent, no stdout. Run the PE import-table walk and name
@@ -2340,11 +2554,27 @@ class LLMLauncher(QMainWindow):
     # ── Health monitor ──────────────────────────────────────────────
 
     def _start_health_monitor(self):
-        self.monitoring = True
         self._health_timer = QTimer(self)
         self._health_timer.timeout.connect(self._check_health)
-        self._health_timer.start(3000)
+        self._set_health_monitoring(True)
         self._check_health()
+
+    def _set_health_monitoring(self, on: bool):
+        """Start/stop the 3 s health poll (reusing the one timer).
+
+        The timer used to keep firing after the server exited — a fresh thread
+        plus an HTTP request every 3 s for the rest of the session, while the
+        status bar read Offline (Audit.md F-10, open since the 2026-07 audit).
+        """
+        self.monitoring = on
+        timer = getattr(self, "_health_timer", None)
+        if timer is None:
+            return
+        if on:
+            if not timer.isActive():
+                timer.start(3000)
+        elif timer.isActive():
+            timer.stop()
 
     def _check_health(self):
         if not self.monitoring:
@@ -2395,10 +2625,19 @@ class LLMLauncher(QMainWindow):
             cursor.removeSelectedText()
 
     def _on_port_changed(self):
+        """Port field commit (editingFinished): preview + client sync."""
         self._update_preview()
+        self._sync_client_ports()
+
+    def _sync_client_ports(self):
+        """Push a validated, committed port into the client configs.
+
+        Called on port commit and after a preset applies host/port — never on
+        every keystroke, and never with an invalid value (Audit.md F-02).
+        """
         port = self.port_entry.text().strip()
-        host = self.host_entry.text().strip() or HOST
-        if not port:
+        if not port.isdigit() or not (1 <= int(port) <= 65535):
+            self._log(f"Port {port!r} is not a valid port — client configs not touched")
             return
         if HERMES_CONFIG:
             try:
@@ -2410,19 +2649,16 @@ class LLMLauncher(QMainWindow):
                     flags=re.DOTALL
                 )
                 if new_content != content:
+                    backup = _backup_user_file(HERMES_CONFIG)
                     HERMES_CONFIG.write_text(new_content, encoding="utf-8")
-                    self._log(f"Hermes: port -> {port}")
-            except Exception:
-                pass
+                    self._log(f"Hermes: port -> {port}"
+                              + (f" (backup {backup.name})" if backup else ""))
+            except Exception as e:
+                self._log(f"Cannot update {HERMES_CONFIG}: {e}")
         if DSH_SETTINGS:
-            try:
-                content = DSH_SETTINGS.read_text(encoding="utf-8")
-                new_content, _ = _dsh_upsert_local_llama(content, host, port)
-                if new_content != content:
-                    DSH_SETTINGS.write_text(new_content, encoding="utf-8")
-                    self._log(f"DSH: port -> {port}")
-            except Exception:
-                pass
+            # One DSH writer, not two: _ensure_dsh_provider() reads the same port
+            # field, and does it with validation and a backup.
+            self._ensure_dsh_provider()
 
     def _update_preview(self):
         model = self.model_entry.text().strip()
@@ -2476,6 +2712,38 @@ class LLMLauncher(QMainWindow):
                     self.params_text.setPlainText(eng["default_params"])
 
 
+def _install_excepthooks():
+    """Report Python errors instead of letting PyQt6 abort the whole process.
+
+    PyQt6 calls qFatal() when a slot raises (measured: exit 0xC0000409, no
+    traceback anywhere), and the kill-on-close job object then reaps the running
+    llama-server with it — so one UI bug becomes a service outage. Installing
+    sys.excepthook is what makes PyQt6 hand the exception over instead
+    (measured: the process survives and the hook receives it).
+    """
+    def report(exc_type, exc, tb):
+        text = "".join(traceback.format_exception(exc_type, exc, tb))
+        print(text, file=sys.stderr, flush=True)
+        if QApplication.instance() is None:
+            return
+        try:
+            box = QMessageBox()
+            box.setWindowTitle("Unexpected error")
+            box.setIcon(QMessageBox.Icon.Warning)
+            box.setText(f"{exc_type.__name__}: {exc}")
+            box.setDetailedText(text)
+            box.exec()
+        except Exception:
+            pass
+
+    sys.excepthook = report
+
+    def report_thread(args):
+        report(args.exc_type, args.exc_value, args.exc_traceback)
+
+    threading.excepthook = report_thread
+
+
 def main():
     # High-DPI awareness on Windows
     try:
@@ -2483,6 +2751,9 @@ def main():
         windll.shcore.SetProcessDpiAwareness(1)
     except Exception:
         pass
+
+    # Turn "unhandled error in a slot" from a process abort into a dialog.
+    _install_excepthooks()
 
     # Kill-on-close Job Object FIRST: any child (llama-server) spawned from
     # now on inherits the job, so this process dying by ANY means (graceful

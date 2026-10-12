@@ -2,6 +2,13 @@
 
 Runs headless (QT_QPA_PLATFORM=offscreen) with the real beellama binary and
 the real IQ4_XS model on a scratch port (8099), never touching 8080/8888.
+
+LIVE CONFIG ISOLATION (Audit.md F-12 / N-03): constructing the window registers
+providers, setting the port rewrites the client configs, and _start_server()
+overwrites launcher_config.json. All three module paths are pointed at a scratch
+file / None before the window exists, so a run cannot repoint the user's Hermes
+or DSH client at 8099. (No restore step is needed: the patching lives in this
+process and dies with it.)
 """
 import sys
 import time
@@ -16,6 +23,13 @@ import launcher  # noqa: E402
 import engine_diag as diag  # noqa: E402
 
 app = launcher.QApplication([])
+
+SCRATCH = REPO / "scripts" / "_cfgtest_tmp"
+SCRATCH.mkdir(exist_ok=True)
+launcher.CONFIG_FILE = SCRATCH / "launcher_config.json"
+launcher.HERMES_CONFIG = None
+launcher.DSH_SETTINGS = None
+
 w = launcher.LLMLauncher()
 
 MODEL = "G:/Ai/Models/qwen3.8-27b-IQ4_XS/qwen3.8-27b-IQ4_XS-pure.gguf"
@@ -65,9 +79,13 @@ print(f"free={free_mb}, need={need_mb} -> level={level} "
       f"(server running: second launch should be red/yellow)")
 
 w._stop_server()
-time.sleep(3)
-snap2 = diag.vram_snapshot()
-free2 = snap2["free_mb"]
+# Retry instead of asserting on one sample: another GPU consumer can move in the
+# same window, which made this line flaky (Audit.md F-12).
+free2 = free_mb
+deadline = time.time() + 15
+while time.time() < deadline and free2 <= free_mb:
+    time.sleep(1)
+    free2 = diag.vram_snapshot()["free_mb"]
 print(f"after stop: free={free2} (VRAM released)")
 assert free2 > free_mb, "VRAM did not free after stop"
 

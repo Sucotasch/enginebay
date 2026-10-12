@@ -22,7 +22,7 @@ sys.path.insert(0, str(HERE.parent))
 
 from PyQt6.QtWidgets import QApplication  # noqa: E402
 
-import launcher  # noqa: E402
+import launcher  # noqa: E402  (needs scripts/ on sys.path for engine_diag)
 
 # Real small GGUFs from the zoo: headers are at the file start, so an 8 KB
 # prefix is a valid GGUF for the parser (magic + a few KVs) and copies fast.
@@ -103,6 +103,45 @@ def main() -> int:
             rows_qwen = dlg.list_w.count()
             dlg.search_ed.setText("")
             assert rows_qwen >= 1 and rows_qwen <= len(dlg._entries), "filter broken"
+
+            # 5b) the filter must not desync row -> model (Audit.md F-01). The
+            # old _pick() indexed the UNFILTERED list with the FILTERED row.
+            dlg.search_ed.setText("qwen")
+            n_filtered = dlg.list_w.count()
+            dlg.list_w.setCurrentRow(min(3, n_filtered - 1))
+            shown = dlg.list_w.currentItem().text()
+            dlg.selected_path = None
+            dlg._pick()
+            assert dlg.selected_path, "nothing selected while filtered"
+            assert os.path.basename(dlg.selected_path) in shown, (
+                f"picked {dlg.selected_path} but the row shows {shown}")
+            dlg.selected_path = None
+            dlg.search_ed.setText("")
+
+            # 5c) a warm cache must not re-scan (Audit.md F-05). The separator
+            # mismatch made every open re-walk the tree and re-read all headers.
+            def open_and_count(root_cfg):
+                counts = {"scan": 0, "meta": 0}
+                _scan, _meta = launcher.scan_library, launcher.diag.gguf_metadata
+                launcher.scan_library = lambda r: (
+                    counts.__setitem__("scan", counts["scan"] + 1), _scan(r))[1]
+                launcher.diag.gguf_metadata = lambda p: (
+                    counts.__setitem__("meta", counts["meta"] + 1), _meta(p))[1]
+                try:
+                    launcher.ModelLibraryDialog(root_cfg, records)
+                finally:
+                    launcher.scan_library, launcher.diag.gguf_metadata = _scan, _meta
+                return counts
+
+            warm = open_and_count(cfg)
+            assert warm["meta"] == 0, f"warm cache still re-read {warm['meta']} headers"
+            assert warm["scan"] == 1, f"expected one tree walk, got {warm['scan']}"
+            # same cache, root spelled with the other separator: the raw
+            # startswith() check used to fail here and rescan everything.
+            fwd = {"model_root": str(root).replace("\\", "/"), "library": cfg["library"]}
+            warm_fwd = open_and_count(fwd)
+            assert warm_fwd["meta"] == 0, (
+                f"forward-slash root re-read {warm_fwd['meta']} headers (separator bug)")
 
             # 6) pick → selected_path
             dlg.list_w.setCurrentRow(0)

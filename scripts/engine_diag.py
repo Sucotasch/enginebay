@@ -47,8 +47,32 @@ def pe_imports(path: str | os.PathLike) -> list[str]:
     A file that is not a PE (or has no import directory) yields no names.
     Delay-loaded imports (data directory 13) are deliberately ignored: a
     missing delay import fails at first call, not at load.
+
+    Reads through mmap instead of read_bytes(): the parse only ever touches the
+    headers and the import tables, yet reading whole files allocated 458 MiB
+    when a large CUDA runtime DLL appeared in the import graph, and froze the
+    GUI ~7 s on a cold cache (Audit.md F-04). Measured after this change:
+    byte-identical import lists, 1.5 ms, 19 KiB peak.
     """
-    data = Path(path).read_bytes()
+    import mmap
+    try:
+        with open(path, "rb") as fh:
+            if os.fstat(fh.fileno()).st_size < 0x40:
+                return []
+            with mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as data:
+                return _pe_imports_impl(data)
+    except (OSError, ValueError):
+        # mmap unavailable (network path, odd filesystem) — fall back to the full
+        # read this function always did. Correctness beats memory here.
+        return _pe_imports_impl(Path(path).read_bytes())
+
+
+def _pe_imports_impl(data) -> list[str]:
+    """Parse the import directory out of a bytes-like PE image.
+
+    `data` is bytes or an mmap object: the body below only slices, and calls
+    len()/find(), which both support.
+    """
     if len(data) < 0x40 or data[:2] != b"MZ":
         return []
     e_lfanew = _le32(data, 0x3C)
@@ -571,7 +595,10 @@ def _pid_name(pid: int) -> str:
 
 JobObjectExtendedLimitInformation = 9
 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
-JOB_OBJECT_LIMIT_BREAKAWAY_OK = 0x1000
+# 0x0800, NOT 0x1000 — see setup_job_tree(). 0x1000 is
+# JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK: "processes created after this flag is
+# set do not join the job", i.e. the exact opposite of the safety net.
+JOB_OBJECT_LIMIT_BREAKAWAY_OK = 0x0800
 
 
 def setup_job_tree() -> bool:
@@ -580,6 +607,22 @@ def setup_job_tree() -> bool:
     Returns True when the job is active. The job handle is deliberately NOT
     closed: KILL_ON_JOB_CLOSE fires when the LAST handle is released, which
     the OS does at process exit — that is the whole mechanism.
+
+    MEASURED PITFALL (fixed 2026-10-13, locked by scripts/test_job_tree.py):
+    JOB_OBJECT_LIMIT_BREAKAWAY_OK is 0x0800, not 0x1000. 0x1000 is
+    JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK — "processes created after this flag
+    is set do not join the job" — the exact opposite of a safety net. With the
+    wrong constant every child stayed out of the job (IsProcessInJob(child)
+    == False) and outlived the hard-killed parent in every run made (numbers
+    in Audit.md §6.7); with 0x0800 it is reaped every run. Nothing looked
+    broken because CreateJobObjectW, AssignProcessToJobObject and
+    SetInformationJobObject all still returned TRUE — only the child's
+    behaviour is wrong, which is why the regression test asserts the child's
+    death and not the return value.
+
+    The call ORDER (assign self, then set the limits — as written below) was
+    measured both ways: with the right constant it is irrelevant. Don't churn
+    on it.
     """
     if os.name != "nt":
         return False

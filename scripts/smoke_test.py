@@ -23,7 +23,9 @@ def main():
     print(f"Model: {model}")
     print()
 
-    client = OpenAI(base_url=base_url, api_key=api_key)
+    # Bounded client: a stalled server must fail the smoke test, not hang it.
+    client = OpenAI(base_url=base_url, api_key=api_key, timeout=30.0, max_retries=0)
+    failures = 0
 
     # Test 1: Health check
     print("--- Test 1: List Models ---")
@@ -73,7 +75,9 @@ def main():
     print("\n--- Test 3: Streaming ---")
     t0 = time.time()
     try:
-        stream = client.chat.completions.create(
+        # `with` closes the stream even when the loop raises — an unclosed
+        # streaming response leaves the connection (and the server slot) open.
+        with client.chat.completions.create(
             model=model,
             messages=[
                 {"role": "user", "content": "Count from 1 to 5, one number per line."},
@@ -81,21 +85,26 @@ def main():
             max_tokens=32,
             temperature=0,
             stream=True,
-        )
-        collected = ""
-        for chunk in stream:
-            if chunk.choices and chunk.choices[0].delta.content:
-                collected += chunk.choices[0].delta.content
+        ) as stream:
+            collected = ""
+            for chunk in stream:
+                if chunk.choices and chunk.choices[0].delta.content:
+                    collected += chunk.choices[0].delta.content
         elapsed = time.time() - t0
         print(f"  Streamed: {collected.strip()[:200]}")
         print(f"  Latency:  {elapsed:.2f}s")
         print(f"  OK")
     except Exception as e:
         print(f"  FAIL — {e}")
+        failures += 1
 
     print(f"\n{'=' * 40}")
+    if failures:
+        print(f"{failures} smoke test(s) FAILED")
+        return 1
     print("All smoke tests passed!")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

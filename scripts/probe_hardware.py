@@ -8,6 +8,7 @@ import platform
 import shutil
 import subprocess
 import sys
+from pathlib import Path
 
 
 def run(cmd: str) -> str:
@@ -82,15 +83,25 @@ def main():
     except Exception as e:
         print(f"  torch probe failed: {e}")
 
-    # Disk
+    # Disk — the drive this repo lives on, not a hardcoded one. ("D:/" was a
+    # machine-specific assumption; `shutil.disk_usage` raises OSError on a
+    # volume that does not exist.)
     print(f"\n--- Disk ---")
-    total, used, free = shutil.disk_usage("D:/")
-    print(f"  D: Total: {total / 1024**3:.0f} GB, Free: {free / 1024**3:.0f} GB")
+    anchor = Path(__file__).resolve().anchor or os.path.abspath(os.sep)
+    try:
+        total, used, free = shutil.disk_usage(anchor)
+        print(f"  {anchor} Total: {total / 1024**3:.0f} GB, Free: {free / 1024**3:.0f} GB")
+    except OSError as e:
+        print(f"  disk probe failed for {anchor}: {e}")
 
-    # llama-server
+    # llama-server — shutil.which, not `where ... 2>/dev/null`: on Windows the
+    # shell redirection creates a stray file named `nul` during every run.
     print(f"\n--- llama-server ---")
-    llama = run("where llama-server 2>/dev/null || echo NOT_FOUND")
-    print(f"  {llama}")
+    exe = shutil.which("llama-server")
+    if exe:
+        print(f"  {exe}")
+    else:
+        print("  NOT_FOUND on PATH (set LLAMA_SERVER, or use the GUI / start-llama.bat)")
 
     print(f"\n{'=' * 60}")
 
