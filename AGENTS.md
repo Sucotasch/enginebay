@@ -98,6 +98,14 @@ expert layer wide.
   the CPU path → −40%/−28% pp). LRU is **cold after load** — first ~200 tokens run slow.
   **Never combine with `--fit`**: fit under-reserves → ~200 MB free → WDDM spill → 3.65 t/s.
   Place experts explicitly (`-cmoe`) and size the cache by hand.
+  **Engine support (checked 2026-11-13):** beellama **v0.4.9+ / v0.5.0 also carry
+  `--moe-cache-mib`** (it merged upstream master `d327bf1f0` on 2026-10-25), so the old
+  "beellama rejects the flag" note is dead. `--moe-cache-cpu-share` is upstream-only
+  (v1.0.0-era) and, per upstream `docs/moe-cache.md`, it mostly does NOT help when the host
+  experts are pinned — and our presets pin them via `--load-mode none`.
+  Upstream also ships **`docs/moe-cache.md` + `scripts/moe-cache-tune.py`** (auto-tunes
+  `--moe-cache-mib` and the cpu-share: 6 runs, fits upload/CPU speeds, replays routing) —
+  use it before hand-tuning a cache size again.
 - ik_llama is for its **dense IQ4_KT/KS niche** (trellis quants, ggml types 144/145, unreadable
   by the other engines) — not for MoE.
 

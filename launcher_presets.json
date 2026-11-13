@@ -75,12 +75,12 @@
     "params": "-c 98304 -np 1 -ngl 99 -fa on -t 5 -tb 6 -ctk q4_0 -ctv q4_0 -b 2048 -ub 512 --kv-unified -cmoe --moe-cache-mib 11500 --load-mode none --jinja --warmup --temp 1.0 --min-p 0.05 --top-p 0.95 --top-k 64 --reasoning off",
     "host": "127.0.0.1",
     "port": "8888",
-    "desc": "MoE Qwen3.6-35B-A3B Q6_K with the upstream expert cache: ALL experts in RAM (-cmoe) + 11.5 GB hot-expert VRAM cache. Measured 40.8 t/s steady decode (+38% vs Bee MoE) — best for CHAT/AGENTIC (long generations). Prefill drops to ~250 t/s: use (Bee MoE) for prompt-heavy work. First ~200 tokens run cold (~28 t/s). REQUIRES the UPSTREAM engine >= b11541 — beellama rejects --moe-cache-mib and dies."
+    "desc": "MoE Qwen3.6-35B-A3B Q6_K with the upstream expert cache: ALL experts in RAM (-cmoe) + 11.5 GB hot-expert VRAM cache. Measured 40.8 t/s steady decode (+38% vs Bee MoE) — best for CHAT/AGENTIC (long generations). Prefill drops to ~250 t/s: use (Bee MoE) for prompt-heavy work. First ~200 tokens run cold (~28 t/s). Needs an engine with the MoE expert cache: upstream >= b11541, or beellama >= v0.4.9 (rebased onto the cache 2026-10-25 — no --moe-cache-cpu-share there)."
   },
   "Gemma-4-26B-A4B (MoE cache)": {
     "params": "-c 98304 -np 1 -ngl 99 -fa on -t 5 -tb 6 -ctk q4_0 -ctv q4_0 -b 2048 -ub 512 --kv-unified -cmoe --moe-cache-mib 10500 --load-mode none --jinja --warmup --temp 1.0 --min-p 0.05 --top-p 0.95 --top-k 64 --reasoning off",
     "host": "127.0.0.1",
     "port": "8888",
-    "desc": "MoE Gemma-4-26B-A4B heretic Q4_K_M with the upstream expert cache: ALL experts in RAM + 10.5 GB cache. Measured 72.2 t/s steady decode (+52% vs Bee MoE, peak 74.7) — the DECODE champion; best for chat/agentic. Prefill ~1101 t/s. First ~200 tokens run cold (~46 t/s). REQUIRES the UPSTREAM engine >= b11541 — beellama rejects --moe-cache-mib and dies."
+    "desc": "MoE Gemma-4-26B-A4B heretic Q4_K_M with the upstream expert cache: ALL experts in RAM + 10.5 GB cache. Measured 72.2 t/s steady decode (+52% vs Bee MoE, peak 74.7) — the DECODE champion; best for chat/agentic. Prefill ~1101 t/s. First ~200 tokens run cold (~46 t/s). Needs an engine with the MoE expert cache: upstream >= b11541, or beellama >= v0.4.9 (rebased onto the cache 2026-10-25 — no --moe-cache-cpu-share there)."
   }
 }

@@ -168,7 +168,7 @@ vs the beellama winners above: **qw +38% / gm +52% decode**, but pp drops
 needs a warmed LRU (first ~200 tokens run 25–47 t/s — cold-start is real).
 
 ### Winners → new presets (ADD-only)
-- **Qwen3.6-35B-A3B (MoE cache)**: base + `-cmoe --moe-cache-mib 11500` → 40.8 t/s steady tg (upstream engine ≥ b11541 only; beellama rejects the flag and dies).
+- **Qwen3.6-35B-A3B (MoE cache)**: base + `-cmoe --moe-cache-mib 11500` → 40.8 t/s steady tg (engine needs the cache: upstream ≥ b11541 **or beellama ≥ v0.4.9** — see the 2026-11 campaign below).
 - **Gemma-4-26B-A4B (MoE cache)**: base + `-cmoe --moe-cache-mib 10500` → 72.2 t/s steady tg.
 - Chat/agentic presets: the cache pair. Prompt-heavy work: keep (Bee MoE) — 420/1530 pp vs 251/1101.
 
@@ -188,3 +188,83 @@ needs a warmed LRU (first ~200 tokens run 25–47 t/s — cold-start is real).
   IQ4_KT 35.9 t/s stays the dense reference. `--cpu-mtp`: NOT merged upstream
   (#29618/19/20 all closed). `--cache-ram` = RAM prompt-state cache (PR #16391),
   not a decode feature.
+
+## ENGINE A/B AFTER llama.cpp v1.0.0 (2026-11-13/14)
+
+Upstream shipped **v1.0.0** (2026-11-13, marker release, binaries in the nightlies) with
+a reworked MoE cache (LRFU/ClassLRU replacement, `--moe-cache-cpu-share`, no CPU wait on
+hits), FP8 KV, and CUDA decode work (few-row MMQ/MMVF, MoE layout linearization).
+beellama rebased onto upstream master `d327bf1f0` (2026-10-25) in **v0.4.9**, so it now
+carries `--moe-cache-mib` too (without `--moe-cache-cpu-share`).
+
+Engines installed for this run (both CUDA 13.5, driver 610.62, DLL check clean):
+`llama.cpp/versions/b12366-cuda-13.5/` (1.0.0-dev, build 12366),
+`beellama.cpp/versions/preview-v0.5.0-cuda-13.5/` (0.5.0, build 13125).
+
+### Cache path (`-cmoe --moe-cache-mib 11500/10500`), steady warm LRU
+scripts: `bench_cache_engines.py` - log: `cache_engines_2026-11.jsonl`
+
+| Model | b11541 (Oct control) | b12366 (ClassLRU) | beellama v0.5.0 |
+|---|---:|---:|---:|
+| Qwen3.6-35B-A3B | 40.82 (41.55/40.10) | 42.32 (44.35/40.30) **+3.7%** | **43.82** (45.68/41.95) **+7.3%** |
+| Gemma-4-26B-A4B | 71.80 (74.76/68.83) | **74.48** (78.03/70.92) **+3.7%** | 73.28 (76.47/70.09) +2.1% |
+| pp (qw/gm) | 251 / 1119 | 257 / 1121 | 249 / 1071 |
+
+The control reproduces the October numbers exactly (40.82 vs 40.81; 71.80 vs 72.2), so the
+protocol is comparable. Gains are real but small (+2...+7%), and the within-config spread
+(first vs second measured gen) is +/-5-10% - treat them as "new engines are not slower and
+are slightly faster", not as a step change.
+
+### No-cache path (`--n-cpu-moe 21/6`), what the v1.0.0 CUDA work does to our (Bee MoE) presets
+scripts: `bench_nocache_engines.py` - log: `nocache_engines_2026-11.jsonl`
+
+| Model | bee v0.4.5 | b11541 | b12366 | bee v0.5.0 |
+|---|---:|---:|---:|---:|
+| Qwen3.6-35B-A3B | **31.37** | 30.62 | 30.48 | 30.29 |
+| Gemma-4-26B-A4B | 47.62 | 46.42 | 47.89 | **48.89** |
+| pp qw | 410 | 415 | **426** | 423 |
+| pp gm | 1539 | 1513 | 1550 | **1576** |
+
+**No measurable win**: all decode values sit inside the +/-5% run noise. The few-row
+CUDA kernels and the MoE layout linearization do not move our expert-offload path
+(the bottleneck there is PCIe/RAM reads of experts, not the MMQ shape).
+
+### Verdict
+Nothing must change: (Bee MoE) presets stay as they are; the (MoE cache) presets gain
+only ~2-7% from newer engines, which is inside the noise band of a single evening.
+b11541 stays a valid cache engine; b12366 is fine too and carries the newer code.
+Do not churn preset numbers for single-digit noise.
+
+### Dense (non-MoE) presets on the new engines
+script: `bench_dense_engines.py` - log: `dense_engines_2026-11.jsonl`
+Model: `qwen3.8-27b-IQ4_XS-pure.gguf` (the file `vram_records.json` pairs with the
+beellama dense presets). Two independent sessions - the second exists because the
+first one's numbers were depressed by machine state (free VRAM 227-295 MB, i.e. the
+blade edge our own VRAM-edge law warns about):
+
+| Config | Run | tg t/s | pp t/s | prompt-cache repeat |
+|---|---|---:|---:|---:|
+| beellama v0.4.7 (Bee KVarN pure) | 1 | 16.52 | **1032.9** | 0.81 s (5.1x) |
+| beellama v0.5.0 (Bee KVarN pure) | 1 | 19.22 | 812.8 | 0.84 s (6.2x) |
+| beellama v0.4.7 (Bee KVarN pure) | 2 | **23.03** | **1032.7** | 0.77 s (5.3x) |
+| beellama v0.5.0 (Bee KVarN pure) | 2 | **23.29** | 836.5 | 0.76 s (6.6x) |
+| b11541 (llama.cpp upstream) | 1 | 12.93 | 861.7 | 0.61 s (8.0x) |
+| b12366 (llama.cpp upstream) | 1 | 13.42 | 926.8 | 0.62 s (7.3x) |
+
+**What is real and what was noise:**
+- **tg on KVarN is equal** (23.03 vs 23.29 in the clean session). The "+16%" of run 1 was
+  machine-state noise, not an engine win: run 1's baseline was depressed to 16.5.
+- **pp on beellama v0.5.0 is a reproducible regression: -19%** (1032.9 -> 812.8 in run 1,
+  1032.7 -> 836.5 in run 2). Likely the KVarN rework for upstream's model-owned
+  no-allocation mode. Do NOT upgrade the dense KVarN presets to v0.5.0 for prompt-heavy
+  work; v0.4.7 keeps the prefill.
+- **Prompt-cache repeat is unchanged** (0.76-0.84 s vs 0.77-0.81 s) - the checkpoint
+  rework in v0.4.9 did not change the warm repeat latency we measured (5-7x).
+- **Dense upstream preset**: b12366 +3.8% tg and +7.6% pp over b11541, both still ~13 t/s
+  because that preset is CPU-FFN-bound (8 ffn layers on the 5820K) - the engine cannot
+  fix it. ik_llama + IQ4_KT (whole model in VRAM, 35.9 t/s) stays the dense reference.
+
+**Dense presets verdict:** no preset change. KVarN dense stays on beellama v0.4.7
+(v0.5.0 trades 19% prefill for nothing measurable); the upstream dense preset can move to
+b12366 (small gain, same class). `Qwen3.6-27B` cannot be tested at all - **the model file
+is not on disk** (preset exists, model absent).

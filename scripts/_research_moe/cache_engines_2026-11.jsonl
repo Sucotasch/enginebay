@@ -1,0 +1,10 @@
+{"engine": "b11541", "model": "qw", "label": "b11541/qw", "extra": [], "free_mb": 1044, "load_s": 41, "ok": true, "warmup": 32.07, "steady": 40.82, "runs": [41.55, 40.1], "pp": 251.5}
+{"engine": "b11541", "model": "gm", "label": "b11541/gm", "extra": [], "free_mb": 1055, "load_s": 21, "ok": true, "warmup": 46.02, "steady": 71.8, "runs": [74.76, 68.83], "pp": 1118.7}
+{"engine": "b12366", "model": "qw", "label": "b12366/qw", "extra": [], "free_mb": 1093, "load_s": 36, "ok": true, "warmup": 30.27, "steady": 42.32, "runs": [44.35, 40.3], "pp": 256.7}
+{"engine": "b12366", "model": "gm", "label": "b12366/gm", "extra": [], "free_mb": 1049, "load_s": 19, "ok": true, "warmup": 47.55, "steady": 74.48, "runs": [78.03, 70.92], "pp": 1120.8}
+{"engine": "bee050", "model": "qw", "label": "bee050/qw", "extra": [], "free_mb": 1120, "load_s": 34, "ok": true, "warmup": 29.71, "steady": 43.82, "runs": [45.68, 41.95], "pp": 248.8}
+{"engine": "bee050", "model": "gm", "label": "bee050/gm", "extra": [], "free_mb": 1076, "load_s": 19, "ok": true, "warmup": 44.75, "steady": 73.28, "runs": [76.47, 70.09], "pp": 1070.6}
+{"engine": "b12366", "model": "qw", "label": "b12366/qw", "extra": [], "free_mb": 1069, "load_s": 31, "ok": true, "warmup": 27.63, "steady": 44.66, "runs": [47.86, 41.47], "pp": 245.2}
+{"engine": "b12366", "model": "gm", "label": "b12366/gm", "extra": [], "free_mb": 1001, "load_s": 19, "ok": true, "warmup": 46.7, "steady": 77.46, "runs": [80.27, 74.65], "pp": 1172.0}
+{"engine": "b12366", "model": "qw", "label": "b12366/qw+--moe-cache-cpu-share_0.8", "extra": ["--moe-cache-cpu-share", "0.8"], "free_mb": 1042, "load_s": 31, "ok": true, "warmup": 29.65, "steady": 47.62, "runs": [49.49, 45.75], "pp": 257.8}
+{"engine": "b12366", "model": "gm", "label": "b12366/gm+--moe-cache-cpu-share_0.8", "extra": ["--moe-cache-cpu-share", "0.8"], "free_mb": 951, "load_s": 19, "ok": true, "warmup": 38.55, "steady": 53.95, "runs": [56.25, 51.64], "pp": 1052.0}

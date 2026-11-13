@@ -467,7 +467,7 @@ half of the thecodacus fork until P0/P1 are settled (issues disabled, zero relea
 - **`GGML_CUDA_REGISTER_HOST` is not a fork feature** — it is in upstream master and in
   our local beellama build (see §3).
 
-## 10. Revisit: localai-org/vllm.cpp (2026-10-10 — checked after the user asked to re-look)
+## 10. Revisit: localai-org/vllm.cpp (2026-10-10, re-checked 2026-11-13)
 
 **What it is:** a C++ 1:1 port of vLLM by the LocalAI team — "Same tokens as vLLM. Same
 throughput. 140x less to install" — continuous batching, paged KV, RadixAttention
@@ -478,32 +478,38 @@ ComfyUI verdict above. Very disciplined for a pre-0.1 project: versioned C ABI
 (`VLLM_ABI_VERSION`), token-exact parity harness vs vLLM, ADR-style `record(...)`
 commits, per-benchmark methodology docs.
 
-**State (2026-10-10):** created 2026-07-02, 448★, 378 open issues (many are the
-project's own R&D lanes, not user bugs). Last release **v0.0.2 on 2026-08-11**, with
-**100+ commits since** — i.e. two months of unreleased churn; the README itself warns
-"Under heavy development… expect breakage if you track main". Recent work: their
-`kolibri1` decode experiments (in-process NUMA interleave +18.6% decode), Tenstorrent
-backend porting, sanitizer lanes, per-model fixes.
+**State (2026-11-13):** created 2026-07-02, **485★**, 382 open issues, pushed daily.
+**Still NO release since v0.0.2 (2026-08-11)** — three months of unreleased churn; the
+README warns "Under heavy development… expect breakage if you track main".
 
-**The blocker for us — Windows is under construction, not abandoned (refined by the
-issue timeline):**
-- v0.0.2 assets: Linux x86_64/aarch64 (CPU/CUDA-fat/Vulkan/musl) + macOS arm64
-  (Metal, Metal+MLX). **Zero Windows binaries shipped yet.**
-- **Infrastructure is ready and intentional:** `scripts/build-windows-release.ps1`
-  exists; the release tooling runs a **Windows POSIX audit** (#3380, closed 2026-10-03);
-  `ci.yml` carries a Windows lane (issues are filed FROM its failures).
-- **Compile health is being actively fixed, weekly:** #3246 (MSVC C4244, gemma3 —
-  closed 2026-09-20), #3308 (clang `-Werror,-Wnull-conversion` on Windows — closed),
-  #3394 (MSVC C4267 `size_t` discipline — closed 2026-10-04). The MSVC build gets
-  closer every week.
-- **Runtime is parked:** #3151 (the **OpenAI API server test crashes with
-  STATUS_ACCESS_VIOLATION** on the Windows CI lane) was self-filed 2026-09-12 and has
-  had **zero updates since** — a queued CI-failure lane, not active work. Same for the
-  early bring-up tails #1475/#1478/#1479/#1480 (CUDA pragmas, POSIX in tests — filed
-  2026-08-20, untouched since).
-- Net: the author (LocalAI team — "runs anywhere" is their brand) is deliberately
-  building toward Windows binaries; current focus is breadth (backends, models,
-  kolibri1 decode work), with Windows runtime debugging queued, not dropped.
+**Windows verdict (evidence, 2026-11-13) — infrastructure moves, runtime is deliberately deferred:**
+- **Release pipeline now HAS Windows jobs** (`.github/workflows/release.yml`): `cpu_windows`
+  and `vulkan_windows`, both on `windows-2022`, producing
+  `vllm.cpp-<ver>-windows-x86_64-msvc-cpu.zip` / `-msvc-vulkan.zip` triplets
+  (zip + sha256 + provenance). `release/release-matrix.json` marks both
+  **`"channel": "preview", "required": true`** — i.e. mandatory for the next release.
+- **NO CUDA-Windows job exists** — the matrix has `cuda_x86`/`cuda_arm64` (Linux) only.
+  For our CUDA fleet this is the decisive gap: even after Windows ships, it ships as
+  **CPU + Vulkan**, and a CUDA build would be ours to make (MSVC + CUDA, our ik_llama
+  precedent).
+- `ci.yml` runs **two `windows-2022` lanes on every push** — Windows is compiled
+  continuously, so compile regressions get caught.
+- Compile health keeps improving: #3479 (`[[maybe_unused]]` NUMA guards, Oct 19),
+  #3490 (BFDOT arm scope, Oct 21), #3246/#3308/#3380 earlier. But **#3530 (open,
+  updated Nov 12)** shows `windows-msvc-vulkan` still red: six `/WX` diagnostics in
+  `flint.cpp` / `flint_tt.cpp` / `qwen3_5.cpp` (`C4456` shadowing, `C3861 __builtin_memcpy`).
+- **Runtime explicitly deferred — their own words** (#3480, closed 2026-10-19,
+  record-only): *"the windows-msvc lanes now proceed past the #3479 compile repairs and
+  die at test_openai_api_server.exe (0xC0000409 fail-fast at startup, before doctest
+  enumeration)… **Investigation is deferred — the team's focus is P150/Kolibri-1** — and
+  this issue owns the deferral with the first probes written down."* So the OpenAI
+  server — the only surface we need — is still broken on Windows **on purpose, for now**.
+  #3151 (STATUS_ACCESS_VIOLATION) remains open since Sep 12.
+- `docs/BUILD.md` has **no Windows build section** — Windows is a preview-channel
+  artifact, not a documented platform yet.
+- Net: they are **moving toward Windows binaries** (CPU/Vulkan, mandatory in the next
+  release) but **not toward Windows-CUDA**, and the server runtime is parked behind
+  P150/Kolibri-1 work. Nothing to integrate today; the earlier MONITOR verdict stands.
 
 **Does it solve anything we lack?** No:
 - GGUF-only → no change to the safetensors/ComfyUI conclusion (§"txt_encoder").
@@ -517,9 +523,13 @@ issue timeline):**
   draft** (their Sept news) — our flagship model in a different quant family — but
   that path is CUDA-only, new, and Windows-blocked like the rest.
 
-**Verdict: MONITOR (unchanged).** The reason we postponed (unstable, fast-moving) is
-still true and now measurable: no release for 2 months while 100+ commits pile up.
-Revisit triggers, all concrete: (a) a release ≥ v0.0.3 whose RELEASE_INDEX includes
-Windows assets; (b) the Windows CI lanes green (#3151 server test passing); (c) EXL3
-Qwen3.8-27B validated on Windows CUDA. Our local clone: `vllm_research/` @ af9171a
-(2026-08-30), gitignored.
+**Verdict: MONITOR (unchanged, re-confirmed 2026-11-13).** Still no release for three
+months while commits pile up. Revisit triggers, all concrete and now sharper because
+the Windows target is known to be CPU/Vulkan-only:
+(a) a release ≥ v0.0.3 whose RELEASE_INDEX includes **Windows** assets — then check
+whether they are CPU/Vulkan only (expected) or CUDA appeared;
+(b) the Windows server runtime fixed — #3151 / the #3480 deferral lifted (the OpenAI
+server is the only surface we need);
+(c) a `cuda_windows` job appearing in `release.yml`/`release-matrix.json` — that is the
+signal that would actually matter for our CUDA fleet.
+Our local clone: `vllm_research/` @ af9171a (2026-08-30), gitignored.

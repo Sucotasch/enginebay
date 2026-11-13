@@ -1,0 +1,8 @@
+{"engine": "bee045", "model": "qw", "label": "bee045/qw/nocache", "ok": true, "load_s": 35, "free_mb": 663, "steady": 31.37, "runs": [30.54, 32.2], "pp": 410.2}
+{"engine": "bee045", "model": "gm", "label": "bee045/gm/nocache", "ok": true, "load_s": 15, "free_mb": 689, "steady": 47.62, "runs": [45.0, 50.23], "pp": 1538.8}
+{"engine": "b11541", "model": "qw", "label": "b11541/qw/nocache", "ok": true, "load_s": 28, "free_mb": 641, "steady": 30.62, "runs": [28.35, 32.89], "pp": 415.4}
+{"engine": "b11541", "model": "gm", "label": "b11541/gm/nocache", "ok": true, "load_s": 15, "free_mb": 677, "steady": 46.42, "runs": [42.8, 50.04], "pp": 1512.9}
+{"engine": "b12366", "model": "qw", "label": "b12366/qw/nocache", "ok": true, "load_s": 28, "free_mb": 635, "steady": 30.48, "runs": [26.8, 34.16], "pp": 426.3}
+{"engine": "b12366", "model": "gm", "label": "b12366/gm/nocache", "ok": true, "load_s": 13, "free_mb": 663, "steady": 47.89, "runs": [43.97, 51.82], "pp": 1549.8}
+{"engine": "bee050", "model": "qw", "label": "bee050/qw/nocache", "ok": true, "load_s": 28, "free_mb": 652, "steady": 30.29, "runs": [27.01, 33.57], "pp": 423.2}
+{"engine": "bee050", "model": "gm", "label": "bee050/gm/nocache", "ok": true, "load_s": 13, "free_mb": 684, "steady": 48.89, "runs": [44.31, 53.48], "pp": 1575.6}
