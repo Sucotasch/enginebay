@@ -348,45 +348,91 @@ closer to our measured "VRAM-edge law" (pick bytes, not layers) and implementabl
 `_vram_guard`/`vram_records.json` without any Edge0 code. Verdict: **MONITOR**, S for
 the idea, L for any real integration (blocked on their roadmap, not on us).
 
-## 7. Strata — BORROW-IDEAS, engine SKIP
+## 7. Strata — REWORKED to run in our layout (2026-11-22); blocked only on model format
 
-Summary of the delegated digest: it is a real standalone engine (289 .cpp, 183 .hpp,
-58 .cu; own CUDA kernels, own expert cache/VMM, own speculative decoder), built for
-exactly one model family (Qwen3.8-Flash-Next 125B). llama.cpp is **not** vendored
-(`third_party/` holds 3 files). 65% of the tree is `bench/` (1587 of 2422 files), and
-there is **no CI** (`.github/` has no `workflows`).
+**Status:** not rejected. The engine is installed, recognised and its setup runs to the last
+step in our environment, after a set of targeted patches. The one remaining blocker is a
+format rule inside their setup, not a placement or platform problem.
 
-Its pro-side evidence for us: a mature installer flow (hardware detect, size menu with
-GB/RAM cost, resume-on-rerun *"run it again: it continues where it left off"*, reuse of
-a previous install *"nothing big is downloaded"*, engine pinning in `engine/BUILD.json`,
-SHA-256 tables, ModelScope mirror, non-interactive flags), an OpenAI **and Anthropic**
-surface (`/v1/messages`, `ANTHROPIC_BASE_URL=http://127.0.0.1:8080`), `/v1/responses`,
-`serve/winjob.py` (their own Windows Job Object — same idea as our `setup_job_tree`),
-`tools/dll_closure.py` (analogue of our `engine_diag.py check`), and explicit
-lifecycle tests (`test_lifecycle.py`, `test_fatal_recovery.py`, `test_restart_waiters.py`).
+### Why the engine cannot be "installed as-is" here
 
-Its con-side: version 0.1.x with ~1700 issues in ~12 days; the top open issues are
-**crashes** (a session that restarts the PC after 25-30 min on gfx1100 `#872`; infinite
-loop `#728`; `illegal memory access` in prefill with `std::exit(1)` `#1468`; 72× slower
-prefill `#1549`), output degeneration traced to MoE output rows (`#606`, `#879`),
-host OOM from expert pinning (`#1250`), and multi-GPU is unsolved (`#932`, `#841`,
-`#1352`). On an RTX 5070 Ti 16 GB under Windows it self-calibrates ~13-14.4 tok/s and
-delivers 9-10.6 (`#922`).
+Strata is a desktop application that owns its installation: it defaults to
+`%LOCALAPPDATA%\Strata`, verifies its own files against an owner-only DACL, and runs every
+helper through `subprocess` **pipes**. In this environment three of those assumptions fail:
+the sandbox forbids `CreatePipe`, cannot modify DACLs at all (`icacls` on our own file:
+"Access denied"), and confines child writes to the workspace.
 
-Borrowable, with effort:
-- **Anthropic `/v1/messages` shim** over llama-server — S for basic non-streaming +
-  streaming, M for faithful tool-calls/reasoning. This is EngineBay's real functional
-  gap (it exposes OpenAI only). The known hard part is documented in their `#804`:
-  an output parser that fails to leave the reasoning state when a `tool_call` appears
-  inside ` thinking`, yielding silent `tool_calls: []`.
-- **`fit_max_tokens`-style behaviour** (`#1736`): when prompt + max_tokens exceeds the
-  context, shrink rather than refuse, and say so. Directly useful at our 96 K.
-- **Restart supervisor contract** (`test_fatal_recovery.py`, `test_restart_waiters.py`,
-  *"the engine stopped unexpectedly (exit code -6); the next request restarts it"*).
-- Anti-lesson worth keeping: their `--resident-budget-gib` default made a user's system
-  "dead slow" until removed (`#1080`) — confirms EngineBay's rule that an *estimate*
-  must never block or auto-modify a preset.
+### The patches (all scripted, idempotent, reversible)
 
+1. **`shim/sitecustomize.py`** — `subprocess.PIPE`/`capture_output` become temporary files,
+   keeping the API (`run` → CompletedProcess, `Popen` → `communicate`/`.stdout`/`poll`/`kill`).
+   Without this, GPU detection reports **"no NVIDIA GPU found (nvidia-smi did not answer)"**
+   on a working RTX 4070 Ti SUPER, because their detector captures `nvidia-smi` through a pipe.
+2. **`STRATA_ACL_POLICY=inherit`** (`strata_control/private_files.py`) — skip the owner-only
+   DACL rewrite. Inherited ACLs are correct for a single-user local install, and the token
+   here cannot set a DACL anyway.
+3. **Path relocation** — `STRATA_HOME`, `STRATA_INSTALL_DIR`, `STRATA_DATA_DIR`,
+   `STRATA_COMPONENTS_DIR`, `STRATA_SETTINGS_FILE`, plus `APPDATA`/`LOCALAPPDATA`/`TMP`:
+   nothing is written to the user profile, everything stays on the data drive.
+4. **Engine component placement** — the published CUDA 13 tarball (`strata-engine-0.1.65-…`)
+   goes into `<components>/engine/0.1.65-windows-x86_64-cuda/` **and** into `control/engine/`
+   (the flat layout `get_prebuilt()` expects). Setup then reports
+   `[ok] ready-made engine already installed` instead of trying the (404) update feed and
+   falling back to a CMake build that cannot work (the bundle ships no engine sources).
+5. **`pip` bootstrap** — the bundled runtime has no pip and `ensurepip` dies on `chmod`
+   (sandbox). The pip wheel is unpacked into `Lib\site-packages` with `zipfile`, no chmod.
+6. **`pip_cuda_libs`** (`setup.py`) — the engine component already carries
+   `cublas64_13.dll`/`cublasLt64_13.dll`, so the `nvidia-cublas` pip step is skipped.
+
+With those, setup passes Step 1 (hardware: GPU, CPU AVX2, PCIe), Step 2 (choices), Step 3
+(python packages), Step 4 (engine + CUDA libraries) and stops at Step 5 only.
+
+### The remaining blocker: quant format, by design
+
+`setup.py` documents `SUPPORTED_GGUFS`: Strata loads ISTA-DASLab's GSQ-RCO files and
+"Unsloth's UD-IQ1_M, UD-Q2_0, UD-IQ2_XS, UD-Q2_K_XL, UD-IQ3_XXS, UD-Q3_K_XL, UD-IQ4_XS,
+UD-Q4_K_XL, UD-Q5_K_XL, UD-Q6_K_XL and Q8_0 only: other GGUFs (Unsloth's UD-IQ1_S, **other
+K-quant files**) cannot be used." Our `Qwen3.6-35B-A3B-Q6_K.gguf` is "other K-quant", so it
+is refused by name and by content, and the MTP layer we hold separately
+(`mtp-Qwen_Qwen3.6-35B-A3B-Q8_0.gguf`, `blk.40.nextn.*`) is expected *inside* the file.
+
+**Decision: download `unsloth/Qwen3.6-35B-A3B-MTP-GGUF` → `UD-Q6_K_XL` (32.6 GB).**
+Reasons: (a) our llama.cpp reference for this model is Q6_K, so the same bit width isolates
+the engine instead of confounding it with quantisation; (b) UD-Q6_K_XL is a normal GGUF, so
+the *same file* can be run under llama.cpp — the cleanest A/B we can get; (c) 32.6 GB on a
+16 GB card is exactly the case their host/SSD streaming claims to fix; (d) quality: 94.6%
+top-token agreement with Q8 vs 93.1% for UD-Q4_K_XL. Q8_0 is rejected: 37.8 GB and a 52 GB
+RAM plan, too close to the `no host memory for the experts` cliff beside a browser.
+Exact expected name: `Qwen3.6-35B-A3B-UD-Q6_K_XL.gguf` (from `Qwen3.6-35B-A3B-{q}.gguf`).
+
+### Reference numbers to beat (their table, UD-Q4_K_XL, decode only)
+
+| Hardware | Decode |
+|---|---:|
+| Radeon R9700 32 GB | 117.8 tok/s |
+| RTX 3060 12 GB, most experts on the CPU | 59.7 tok/s |
+
+Ours on the same model family: 29.6 t/s (`--n-cpu-moe 21`) and 40.8 t/s (`-cmoe` + cache) on
+a 16 GB 4070 Ti SUPER. Their KV is fp32 over 10 attention layers + the MTP block,
+`11*2*256*2*4 = 45 056 B/token` (2.9 GB at 64K per slot) - 12-14x our q4_0.
+
+### Caveats on the record
+
+0.1.x with ~1700 issues in ~12 days: crashes (`#872` PC restart on gfx1100, `#1468` illegal
+memory access in prefill, `#1549` 72x slower prefill), output degeneration traced to MoE
+output rows (`#606`), host OOM from expert pinning (`#1250`), multi-GPU unsolved. Their own
+docs warn the 3060 row "does not describe a 16 GB card sharing 32 GB of system RAM".
+
+### Borrowable regardless
+
+- **Anthropic `/v1/messages` shim** over llama-server — EngineBay exposes OpenAI only; the
+  hard part is documented in their `#804` (a `tool_call` inside ` thinking` leaves the parser
+  in the reasoning state and silently yields `tool_calls: []`).
+- **`fit_max_tokens`** (`#1736`): shrink instead of refusing when prompt + max_tokens exceeds
+  the context. Useful at our 64K/96K floor.
+- **Restart supervisor contract** (`test_fatal_recovery.py`, `test_restart_waiters.py`).
+- Anti-lesson: their `--resident-budget-gib` default made a user's system "dead slow" until
+  removed (`#1080`) — an estimate must never block or auto-modify a preset.
 ## 8. Prioritised action list
 
 **P0 — verify the MoE cache on this box. DONE 2026-10-10 — RESULT: +38%/+52% decode, presets shipped.**

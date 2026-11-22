@@ -332,6 +332,228 @@ def _classify_beellama_asset(name: str):
     return (kind, cuda) if cuda else None
 
 
+# ── Strata: an engine that is NOT llama-server shaped ────────────────
+# Everything below is verified against Strata 0.1.65 sources, not assumed:
+#   * setup.py writes the run config to <STRATA_INSTALL_DIR>/strata-<tag>.json;
+#   * `strata serve --config <that json> --host H --port P` runs the server IN THE
+#     FOREGROUND (strata_cli/cli.py), which is what we need as a child process —
+#     `strata launch --no-tui` returns immediately and leaves the server behind;
+#   * context / kv / drafting are decided at SETUP time; `serve` has no --context,
+#     so preparing a model is a separate (idempotent) step;
+#   * setup.py's SUPPORTED_GGUFS accepts ISTA-DASLab GSQ-RCO and Unsloth UD-*/Q8_0
+#     only — a plain K-quant GGUF is refused by design, so we refuse it first with
+#     a message that says what to download instead of Strata's generic failure;
+#   * privacy: strata_control/private_files.py known_roots() honours STRATA_HOME /
+#     STRATA_PROFILE_DIR / STRATA_RUNTIME_DIR / STRATA_STATE_DIR / STRATA_INSTALL_DIR,
+#     discovery.py adds STRATA_INSTALL_DIR + STRATA_SETTINGS_FILE, and
+#     engine_component.py reads STRATA_COMPONENTS_DIR. APPDATA/LOCALAPPDATA/TMP are
+#     pinned too, so even a path that ignores the STRATA_* names cannot reach the
+#     user profile.
+STRATA_QUANTS = {                     # GGUF arch -> (Strata family, allowed model keys)
+    "qwen35moe": ("qwen36", ("UD-Q4_K_XL", "UD-Q6_K_XL", "Q8_0")),
+    "inkling2_loop": ("inkling-2-mini",
+                      ("UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-Q8_K_XL")),
+}
+STRATA_SERVE_FLAGS = {"--parallel", "--max-queue", "--queue-timeout",
+                      "--offline", "--batch-groups"}
+
+#: Header markers Strata's engines demand, measured 2026-11-22 (both refusals were
+#: real: "strata-q36: missing qwen35moe.nextn_predict_layers" and
+#: "open: GGUF: missing tensor loop_res_query.weight"):
+#:   qwen36  needs the MTP build  -> unsloth/Qwen3.6-35B-A3B-MTP-GGUF (UD-Q6_K_XL 32.61 GB);
+#:           the same quant from .../Qwen3.6-35B-A3B-GGUF is 31.84 GB WITHOUT the layer.
+#:   inkling needs Unsloth's fork layout (48 visits, loop_res_query) -> unsloth/
+#:           Inkling-2-Mini-GGUF; the mainline llama.cpp build (24 blocks) is refused.
+STRATA_MARKERS = {"qwen36": ("nextn_predict_layers", "MTP layer"),
+                  "inkling-2-mini": ("loop_res_query", "Unsloth fork layout")}
+
+
+def gguf_header_markers(model_path: str | Path, limit_mb: int = 128) -> dict:
+    """Cheap bounded scan of the GGUF header for the marker names Strata requires."""
+    found = {marker: False for marker, _ in STRATA_MARKERS.values()}
+    try:
+        with open(model_path, "rb") as f:
+            data = f.read(limit_mb * 1024 * 1024)
+    except OSError:
+        return found
+    for marker in found:
+        found[marker] = marker.encode() in data
+    return found
+
+
+def strata_version_dir(path: str | Path) -> Path:
+    """The version folder of an installed Strata (walks up to the one holding control/)."""
+    p = Path(path).resolve()
+    for cand in (p, *p.parents):
+        if (cand / "control" / "strata.py").is_file():
+            return cand
+    return p.parent
+
+
+def strata_quant_of(model_path: str | Path) -> str | None:
+    """The Strata model key named in the file name (UD-Q4_K_XL / UD-Q6_K_XL / Q8_0)."""
+    name = Path(model_path).name.upper()
+    for quant in ("UD-Q4_K_XL", "UD-Q6_K_XL", "Q8_0"):
+        if quant.upper() in name:
+            return quant
+    return None
+
+
+def _strata_pick(arch: str | None, name: str,
+                 markers: dict | None = None) -> tuple[str, str]:
+    """(family, model key) for an arch + file name; raises ValueError when refused.
+
+    `markers` is the header scan; when given, the layout Strata insists on is enforced
+    BEFORE the engine starts (its own refusal is a one-line "missing tensor" that says
+    nothing about which file the user should have).
+    """
+    fam = STRATA_QUANTS.get(arch)
+    if fam is None:
+        supported = ", ".join(f"{a} ({f[0]})" for a, f in STRATA_QUANTS.items())
+        raise ValueError(
+            f"Strata cannot run this model architecture ({arch or 'unknown'}). "
+            f"Strata supports: {supported}.")
+    family, quants = fam
+    upper = name.upper()
+    quant = next((q for q in quants if q.upper() in upper), None)
+    if quant is None:
+        raise ValueError(
+            f"Strata loads only Unsloth's UD-* / Q8_0 packs of {family}, not "
+            f"'{name}'. Supported: {', '.join(quants)}.")
+    marker, what = STRATA_MARKERS[family]
+    if markers is not None and not markers.get(marker):
+        if family == "qwen36":
+            raise ValueError(
+                f"'{name}' has no {what}. Strata's Qwen3.6 engine requires the MTP "
+                f"build: unsloth/Qwen3.6-35B-A3B-MTP-GGUF (UD-Q6_K_XL is 32.61 GB). "
+                f"The same quant from unsloth/Qwen3.6-35B-A3B-GGUF is 31.84 GB "
+                f"without that layer.")
+        raise ValueError(
+            f"'{name}' has no {what}. Strata's Inkling engine needs Unsloth's fork "
+            f"layout of Inkling-2-Mini (48 visits); the mainline llama.cpp build "
+            f"(24 blocks) is refused. Use unsloth/Inkling-2-Mini-GGUF.")
+    return family, quant
+
+
+def strata_preflight(model_path: str | Path) -> dict:
+    """Everything Strata needs decided from the file itself: arch, quant, layout."""
+    meta = {}
+    if diag is not None:
+        try:
+            meta = diag.gguf_metadata(str(model_path)) or {}
+        except Exception:
+            meta = {}
+    markers = gguf_header_markers(model_path)
+    family, quant = _strata_pick(meta.get("arch"), Path(model_path).name, markers)
+    return {"arch": meta.get("arch"), "family": family, "quant": quant,
+            "markers": markers}
+
+
+def strata_family_for(model_path: str | Path) -> tuple[str, str]:
+    """(family, model key) for a GGUF, from its ARCH metadata plus the quant tag.
+
+    The arch comes from the GGUF header (engine_diag), never from the file name.
+    """
+    info = strata_preflight(model_path)
+    return info["family"], info["quant"]
+
+
+def strata_env(version_dir: str | Path, model_path: str | Path = "") -> dict:
+    """Environment that keeps every Strata-owned file inside the engine folder."""
+    v = Path(version_dir)
+    state = v / "state"
+    env = {
+        "STRATA_HOME": state / "home",
+        "STRATA_PROFILE_DIR": state / "profile",
+        "STRATA_RUNTIME_DIR": state / "runtime",
+        "STRATA_STATE_DIR": state / "state",
+        "STRATA_INSTALL_DIR": state / "install",
+        "STRATA_COMPONENTS_DIR": state / "components",
+        "STRATA_SETTINGS_FILE": state / "install" / "app-settings.json",
+        "APPDATA": state / "appdata" / "Roaming",
+        "LOCALAPPDATA": state / "appdata" / "Local",
+        "TMP": state / "tmp",
+        "TEMP": state / "tmp",
+        "PYTHONPATH": os.pathsep.join([str(v / "shim"), str(v / "control")]),
+        "PYTHONUTF8": "1",
+        # our engine component is installed by the launcher, not fetched by setup
+        "STRATA_ALLOW_NO_ENGINE": "1",
+    }
+    return {k: str(val) for k, val in env.items()}
+
+
+def strata_prepare_argv(version_dir: str | Path, model_path: str,
+                        params: str = "") -> list[str]:
+    """`setup.py` argv: adopts the user's GGUF, builds the pack, writes the run config.
+
+    Family-aware on purpose: qwen36 takes --mtp (its engine refuses a file without the
+    layer), Inkling takes neither --mtp nor --drafter - DSpark is its default and there
+    is nothing to choose (verified in inkling_family.py: DRAFTERS = ("off", "dspark")).
+    """
+    v = Path(version_dir)
+    family, quant = strata_family_for(model_path)
+    ctx = 65536
+    tokens = shlex.split(params, posix=True) if params else []
+    for i, tok in enumerate(tokens[:-1]):
+        if tok == "--context" and tokens[i + 1].isdigit():
+            ctx = int(tokens[i + 1])
+    model = Path(model_path)
+    args = [str(v / "control" / "python" / "python.exe"),
+            str(v / "control" / "setup.py"),
+            "--yes", "--no-start",
+            "--family", family, "--model", quant,
+            "--context", str(ctx), "--vision", "no"]
+    if family == "qwen36":
+        args += ["--mtp", "on"]
+    args += ["--data-dir", str(v / "state" / "packs"),
+             "--gguf-dir", str(model.parent)]
+    return args
+
+
+def strata_config_path(version_dir: str | Path) -> Path | None:
+    """The newest run config setup.py left in the install folder, or None."""
+    install = Path(version_dir) / "state" / "install"
+    if not install.is_dir():
+        return None
+    cands = [p for p in install.glob("strata-*.json") if p.is_file()]
+    return max(cands, key=lambda p: p.stat().st_mtime) if cands else None
+
+
+def strata_serve_argv(version_dir: str | Path, model_path: str, params: str,
+                      host: str, port: str) -> list[str]:
+    """`strata serve` argv for an already prepared model (foreground server)."""
+    v = Path(version_dir)
+    cfg = strata_config_path(v)
+    if cfg is None:
+        raise ValueError(
+            "This model has not been prepared for Strata yet: run the setup step "
+            "for it once (it builds the pack and writes the run config).")
+    extra = []
+    toks = shlex.split(params, posix=True) if params else []
+    i = 0
+    while i < len(toks):
+        flag = toks[i].split("=", 1)[0]
+        if flag in STRATA_SERVE_FLAGS:
+            extra.append(toks[i])
+            if "=" not in toks[i] and i + 1 < len(toks):
+                extra.append(toks[i + 1])       # the flag's value travels with it
+                i += 1
+        i += 1
+    return [str(v / "control" / "python" / "python.exe"),
+            str(v / "control" / "strata.py"), "serve",
+            "--config", str(cfg), "--host", host, "--port", port, *extra]
+
+
+def default_engine_argv(binary: str, model: str, params: str,
+                        host: str, port: str) -> list[str]:
+    """The llama-server argv shape every other engine uses (unchanged behaviour)."""
+    argv = [binary, "-m", model, "--host", host, "--port", port,
+            "--alias", "Local Model"]
+    if params:
+        argv += shlex.split(resolve_param_paths(params), posix=True)
+    return argv
+
+
 ENGINES = {
     "llama.cpp": {
         "label": "llama.cpp (upstream)",
@@ -379,31 +601,73 @@ ENGINES = {
         "incompatible_params": ("--kv-unified", "kvarn", "--kv-tail-tokens",
                                 "--spec-draft-n-max", "draft-mtp"),
     },
+    "strata": {
+        "label": "Strata (own engine — Anthropic API, host/SSD expert tier)",
+        "repo": "Niko1221/Strata",
+        "api": "https://api.github.com/repos/Niko1221/Strata/releases",
+        "versions_dir": SCRIPT_DIR / "strata" / "versions",
+        "classify": None,
+        "manual_build": True,
+        "build_script": "scripts\\strata_install.py",
+        # --context is consumed by the PREPARE step (setup.py), which is where Strata
+        # fixes context/kv/drafting; `strata serve` cannot change it later.
+        "default_params": "--context 65536 --parallel 1",
+        "entry_rel": "control/strata.py",   # what makes a version folder usable
+        "build_argv": strata_serve_argv,
+        "env": strata_env,
+        "prepare_argv": strata_prepare_argv,
+        # llama-server flags Strata has no equivalent for: a preset saved for
+        # llama.cpp must not be replayed silently on this engine.
+        "incompatible_params": ("-c", "-ngl", "--n-gpu-layers", "-b", "-ub", "-fa",
+                                "--flash-attn", "--cache-type-k", "--cache-type-v",
+                                "--kv-unified", "--n-cpu-moe", "-cmoe", "-np",
+                                "--moe-cache-mib", "--jinja", "--reasoning",
+                                "--load-mode", "--alias"),
+    },
 }
 
 DEFAULT_ENGINE = "llama.cpp"
 ENGINES[DEFAULT_ENGINE]["versions_dir"].mkdir(parents=True, exist_ok=True)
 ENGINES["beellama.cpp"]["versions_dir"].mkdir(parents=True, exist_ok=True)
 ENGINES["ik_llama.cpp"]["versions_dir"].mkdir(parents=True, exist_ok=True)
+ENGINES["strata"]["versions_dir"].mkdir(parents=True, exist_ok=True)
 
 # Backward-compatible aliases
 VERSIONS_DIR = ENGINES["llama.cpp"]["versions_dir"]
 
 
-def get_installed_versions(versions_dir: Path, active_path: str | None = None) -> list[dict]:
+def _version_entry(d: Path, entry_rel: str | tuple[str, ...]) -> Path | None:
+    """The engine's entry file inside one version folder (a name or candidates)."""
+    for rel in ((entry_rel,) if isinstance(entry_rel, str) else entry_rel):
+        cand = d / rel
+        if cand.exists():
+            return cand
+    return None
+
+
+def get_installed_versions(versions_dir: Path, active_path: str | None = None,
+                           entry_rel: str | tuple[str, ...] = "llama-server.exe") -> list[dict]:
+    """Installed engines under `versions_dir`.
+
+    `entry_rel` is the file that makes a folder a usable version: llama-server.exe
+    for the three llama.cpp-family engines (also looked up one level down, as
+    before), control/strata.py for Strata.
+    """
     versions = []
     if not versions_dir.exists():
         return versions
+    names = (entry_rel,) if isinstance(entry_rel, str) else entry_rel
     for d in sorted(versions_dir.iterdir(), reverse=True):
         if d.is_dir():
-            exe = d / "llama-server.exe"
-            if not exe.exists():
+            exe = _version_entry(d, entry_rel)
+            if exe is None:
                 for sub in d.iterdir():
                     if sub.is_dir():
-                        exe = sub / "llama-server.exe"
-                        if exe.exists():
+                        cand = _version_entry(sub, entry_rel)
+                        if cand is not None:
+                            exe = cand
                             break
-            exe_str = str(exe) if exe.exists() else None
+            exe_str = str(exe) if exe is not None and exe.exists() else None
             is_active = False
             if active_path and exe_str:
                 is_active = active_path == exe_str
@@ -1727,7 +1991,8 @@ class LLMLauncher(QMainWindow):
         self.versions_list.clear()
         active = self.bin_entry.text().strip() if hasattr(self, 'bin_entry') else None
         eng = self._current_engine()
-        self.installed_versions = get_installed_versions(eng["versions_dir"], active)
+        self.installed_versions = get_installed_versions(
+            eng["versions_dir"], active, eng.get("entry_rel", "llama-server.exe"))
         if not self.installed_versions:
             self.versions_list.addItem("  (no installed versions)")
             return
@@ -2099,14 +2364,25 @@ class LLMLauncher(QMainWindow):
         try:
             # Build argv as a list (no shell) so nested quotes in params
             # (e.g. --chat-template-kwargs "{...}") survive verbatim.
-            argv = [binary, "-m", model, "--host", host, "--port", port,
-                    "--alias", "Local Model"]
-            if params:
-                params = resolve_param_paths(params)
-                argv += shlex.split(params, posix=True)
+            # Engines that are not llama-server shaped supply their own builder and
+            # environment (ENGINES[...]["build_argv"] / ["env"]); everything else
+            # keeps the exact argv shape it had before.
+            eng = ENGINES.get(self._current_engine_id(), {})
+            builder = eng.get("build_argv")
+            env_vars = None
+            if builder is not None:
+                version_dir = strata_version_dir(binary)
+                argv = builder(version_dir, model, params, host, port)
+                env_fn = eng.get("env")
+                if env_fn is not None:
+                    env_vars = dict(os.environ)
+                    env_vars.update(env_fn(version_dir, model))
+            else:
+                argv = default_engine_argv(binary, model, params, host, port)
             self._log(f"Launching: {' '.join(argv)}")
             self.process = subprocess.Popen(
                 argv,
+                env=env_vars,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 creationflags=subprocess.CREATE_NEW_PROCESS_GROUP
                            | subprocess.CREATE_NO_WINDOW

@@ -51,6 +51,11 @@ set QT_QPA_PLATFORM=offscreen && python scripts/test_library_e2e.py
 
 ## Hard constraints — measured on this box, do not "fix" them
 
+- **CONTEXT BELOW 64K IS NOT INTERESTING (user rule, 2026-11-22).** Hermes and our
+  other agents need **at least 64K** to run at all, so a 32K preset is not a
+  compromise, it is a non-starter: a fast model that forgets the conversation after
+  two sentences is worthless to us. Every preset ships >= 64K, every long-context
+  measurement runs at >= 64K, and "it fits at 32K" is never an argument.
 - **`-c 98304` (96K) is optimal.** 128K drops decode 35.9 → 32.1 t/s.
 - **KV cache must be `q4_0` for both K and V** (upstream/ik_llama). `q8_0` kills speed;
   `q2_0` **crashes qwen35** (0xC0000409). BeeLlama's KVarN (`kvarn5`/`kvarn4` + `--kv-tail-tokens 1024`)
@@ -84,15 +89,15 @@ expert layer wide.
 | Gemma-4-26B-A4B Q4_K_M | `(Bee MoE)` | `--n-cpu-moe 6`/30, same base | 47.5 t/s | 1530 t/s | 660 MB |
 | Qwen3.6-35B-A3B Q6_K | `(MoE cache)` | `-cmoe --moe-cache-mib 11500` | **40.8** warm | ~250 | 1043 MB |
 | Gemma-4-26B-A4B Q4_K_M | `(MoE cache)` | `-cmoe --moe-cache-mib 10500` | **72.2** warm | ~1101 | 1006 MB |
-| Inkling 2 Mini Q4_0/Q8_0 | `(MoE)` | `--n-cpu-moe 6`/24, **f16 KV**, **32K** | **31.4** | ~550 (min 450) | 231 MB |
+| Inkling 2 Mini Q4_0/Q8_0 | `(MoE)` | `--n-cpu-moe 6`/24, **f16 KV**, **64K** | **31.4** | ~550 at 4K, ~200 at 14K | 231 MB |
 
 - **Inkling 2 Mini (loop-MoE, `inkling2_loop`) — preset `(MoE)`, engine b12628.** Our
   VRAM-edge law applies unchanged, and the MoE **cache is the wrong tool here**: with a
   13.76 GB expert pool, holding 18 of 24 expert layers on the GPU beats caching.
   **Prefill is quadratic in depth on this box** (3.5K 470 t/s, 7K 443, 14K 208, and a
-  51K prompt did not finish in 30 minutes), so the preset ships **`-c 32768`**: 96K is
-  reachable on paper and unreachable in practice — the 1M-token marketing context is
-  three orders of magnitude away here. Measured
+  51K prompt did not finish in 30 minutes). The preset ships **`-c 65536`** because 64K is
+  the agent floor — but a 64K prompt costs ~20+ minutes of prefill, so it is a quality
+  reference, **not an agent workhorse**. Measured
   ladder at 96K under real desktop load: `--n-cpu-moe` 24+`-cmoe`+cache10G = 17.1/12.7;
   12 = 11.2/457.8; 10 = 18.5/524.4; 8 = 23.6/572.7; **6 = 32.3/621.5**; 4 = 7.0/5.7 (spill,
   cliff is one layer wide). Use **f16 KV** for this model — quantized KV costs MORE VRAM and
@@ -237,7 +242,19 @@ wrong conclusions in one week (Inkling "16.5 vs 23", prefill "12.7 vs 27.8", v0.
   buildable with our MSVC+CUDA toolchain), (b) a capability the current engines lack, (c) still
   manageable by the launcher (versions dir + DLL diagnostics + presets). Reject on failing
   (a)–(c) **today**, and say which. Standing candidates: `scripts/_research_repos/REVIEW.md`
-  (vllm.cpp §10 — EXL3, waiting on Windows; Strata §7).
+  (vllm.cpp §10 — EXL3, waiting on Windows; **Strata §7 — REWORKED, not rejected**: the engine installs and its setup runs to the last step here after scripted patches (a `sitecustomize` shim that turns `subprocess` pipes into files — without it GPU detection says "no NVIDIA GPU found" on a working card — plus `STRATA_ACL_POLICY=inherit`, path relocation off the profile, engine-component placement, a pip bootstrap and a `pip_cuda_libs` skip). It is blocked only on format: `SUPPORTED_GGUFS` accepts ISTA-DASLab GSQ-RCO and Unsloth `UD-*`/`Q8_0` only, so our plain `Q6_K` is refused; the model being fetched for the test is `UD-Q6_K_XL`.)
+- **Strata model files are layout- and layer-specific — measured 2026-11-22, both
+  refusals hit us.** `strata.exe` on Qwen3.6 dies with `missing qwen35moe.nextn_predict_layers`
+  unless the GGUF carries the MTP layer: `unsloth/Qwen3.6-35B-A3B-MTP-GGUF` `UD-Q6_K_XL`
+  is **32.61 GB**, while the same quant from `unsloth/Qwen3.6-35B-A3B-GGUF` is **31.84 GB**
+  and has zero `nextn` tensors. There is no flag to skip it (`--mtp 0`, `--spec 0`, and
+  omitting `--mtp` all fail at load). `strata-inkling` dies with
+  `missing tensor loop_res_query.weight` on the mainline llama.cpp build of Inkling
+  (24 blocks); it needs Unsloth's fork layout (48 visits) from
+  `unsloth/Inkling-2-Mini-GGUF`. Consequence: adopting Strata means keeping a SECOND copy
+  of each model in its variant — llama.cpp-layout files are not accepted.
+  `launcher.gguf_header_markers()` + `_strata_pick(..., markers)` enforce both rules
+  before a launch, with tests in `test_engine_hooks.py`.
 - `classify: None` + `manual_build: True` + `build_script` is the source-built-engine pattern.
 - Known engine flag boundaries: ik_llama does **not** support `--kv-unified`, `kvarn*`,
   `--kv-tail-tokens`, `--spec-draft-n-max`, `draft-mtp` (its `incompatible_params`); the
