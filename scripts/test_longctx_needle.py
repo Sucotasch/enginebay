@@ -86,6 +86,8 @@ def main() -> int:
                     help="share of the context the document should fill")
     ap.add_argument("--port", type=int, default=8099)
     ap.add_argument("--seed", type=int, default=12345)
+    ap.add_argument("--max-tokens", type=int, default=512,
+                    help="budget for the answer (a reasoning model spends some on thinking first)")
     a = ap.parse_args()
 
     proc = None
@@ -120,7 +122,7 @@ def main() -> int:
 
         t0 = time.time()
         r = post(url, {"messages": [{"role": "user", "content": doc}],
-                       "max_tokens": 64, "temperature": 0.0, "stream": False},
+                       "max_tokens": a.max_tokens, "temperature": 0.0, "stream": False},
                  timeout=a.timeout)
         dt = time.time() - t0
         msg = (r.get("choices") or [{}])[0].get("message", {}) or {}

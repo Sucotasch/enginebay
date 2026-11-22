@@ -123,6 +123,15 @@ expert layer wide.
   the CPU path → −40%/−28% pp). LRU is **cold after load** — first ~200 tokens run slow.
   **Never combine with `--fit`**: fit under-reserves → ~200 MB free → WDDM spill → 3.65 t/s.
   Place experts explicitly (`-cmoe`) and size the cache by hand.
+  **Dense KVarN stays on beellama v0.4.7** - reproduced 2026-11-22 on the validated
+  `bench_dense_engines.py` protocol (qwen3.8-27b-IQ4_XS-pure, 96K, 2x250 tokens + 4.2K
+  prefill): v0.4.7 **25.37 t/s / 1025.7 pp**, preview-v0.5.0 **12.58 / 726.9** (broken),
+  v0.5.0 stable **22.59 / 1004.3** (-11% decode). So the release fixes the preview's
+  collapse but only returns to parity-plus, it does not beat v0.4.7. An earlier note here
+  claimed "+12.8% prefill for stable" - that was measured with dirty GPU starts and is
+  withdrawn. Upstream at the same protocol: b11541 12.66 / 823.3, b12366 13.00 / 923.8,
+  b12628 12.78 / 890.1 - so beellama KVarN is ~2x upstream on decode for this dense model,
+  which is exactly why the preset exists.
   **Engine support (checked 2026-11-13):** beellama **v0.4.9+ / v0.5.0 also carry
   `--moe-cache-mib`** (it merged upstream master `d327bf1f0` on 2026-10-25), so the old
   "beellama rejects the flag" note is dead. `--moe-cache-cpu-share` is upstream-only
@@ -208,6 +217,13 @@ wrong conclusions in one week (Inkling "16.5 vs 23", prefill "12.7 vs 27.8", v0.
 
 ## Gotchas that cost real debugging time
 
+- **Never start the next server within seconds of killing the previous one.** `terminate()`
+  removes the process, but WDDM releases the VRAM later; a start inside that window spills
+  from the first token. Measured 2026-11-22: the SAME dense-27B-96K config gave
+  **16.03 t/s / 1096 pp with 883 MB free** and **5.22 / 33.2 with 174 MB**, and every
+  "collapse" run had started seconds after a kill. Before each launch wait until the PID is
+  gone AND free VRAM is back to its baseline (≥15 GB on an empty card), then start. This,
+  not the engine, is what made a 100×-tested preset look unstable.
 - **A UTF-8 BOM breaks the launcher**: JSON files are read with `read_text(encoding="utf-8")`,
   and PowerShell `Set-Content -Encoding UTF8` (v5) writes a BOM → `json.load` dies. Rewrite
   with `utf8NoBOM` or Python.
@@ -242,19 +258,19 @@ wrong conclusions in one week (Inkling "16.5 vs 23", prefill "12.7 vs 27.8", v0.
   buildable with our MSVC+CUDA toolchain), (b) a capability the current engines lack, (c) still
   manageable by the launcher (versions dir + DLL diagnostics + presets). Reject on failing
   (a)–(c) **today**, and say which. Standing candidates: `scripts/_research_repos/REVIEW.md`
-  (vllm.cpp §10 — EXL3, waiting on Windows; **Strata §7 — REWORKED, not rejected**: the engine installs and its setup runs to the last step here after scripted patches (a `sitecustomize` shim that turns `subprocess` pipes into files — without it GPU detection says "no NVIDIA GPU found" on a working card — plus `STRATA_ACL_POLICY=inherit`, path relocation off the profile, engine-component placement, a pip bootstrap and a `pip_cuda_libs` skip). It is blocked only on format: `SUPPORTED_GGUFS` accepts ISTA-DASLab GSQ-RCO and Unsloth `UD-*`/`Q8_0` only, so our plain `Q6_K` is refused; the model being fetched for the test is `UD-Q6_K_XL`.)
-- **Strata model files are layout- and layer-specific — measured 2026-11-22, both
-  refusals hit us.** `strata.exe` on Qwen3.6 dies with `missing qwen35moe.nextn_predict_layers`
-  unless the GGUF carries the MTP layer: `unsloth/Qwen3.6-35B-A3B-MTP-GGUF` `UD-Q6_K_XL`
-  is **32.61 GB**, while the same quant from `unsloth/Qwen3.6-35B-A3B-GGUF` is **31.84 GB**
-  and has zero `nextn` tensors. There is no flag to skip it (`--mtp 0`, `--spec 0`, and
-  omitting `--mtp` all fail at load). `strata-inkling` dies with
-  `missing tensor loop_res_query.weight` on the mainline llama.cpp build of Inkling
-  (24 blocks); it needs Unsloth's fork layout (48 visits) from
-  `unsloth/Inkling-2-Mini-GGUF`. Consequence: adopting Strata means keeping a SECOND copy
-  of each model in its variant — llama.cpp-layout files are not accepted.
-  `launcher.gguf_header_markers()` + `_strata_pick(..., markers)` enforce both rules
-  before a launch, with tests in `test_engine_hooks.py`.
+  (vllm.cpp §10 — EXL3, waiting on Windows. Strata is **not** a standing candidate: it was
+  integrated, measured and removed — see the next bullet.)
+- **Strata was integrated, measured, and REMOVED from the app (2026-11-22).** The engine
+  entry, the `build_argv`/`env`/`prepare_argv` hooks and `entry_rel` are gone; only
+  `default_engine_argv()` (the old argv, covered by `scripts/test_engine_argv.py`) remains.
+  Why: on the SAME file and context it decoded 25.94 t/s against llama.cpp's 35.12 at 64K,
+  and it refuses llama.cpp-layout models - `missing qwen35moe.nextn_predict_layers` unless
+  the GGUF carries the MTP layer (`...-MTP-GGUF` 32.61 GB vs `...-GGUF` 31.84 GB, zero
+  nextn tensors; `--mtp 0`, `--spec 0` and omitting `--mtp` all fail at load), and
+  `strata-inkling` needs Unsloth's 48-visit fork layout (`missing tensor
+  loop_res_query.weight` on our 24-block build). Adopting it would mean a SECOND copy of
+  every model. Read `scripts/_research_repos/REVIEW.md` §7 and the "THIRD-PARTY ENGINES"
+  section of RESEARCH.md before re-adding it; the code is in history at f8c8833.
 - `classify: None` + `manual_build: True` + `build_script` is the source-built-engine pattern.
 - Known engine flag boundaries: ik_llama does **not** support `--kv-unified`, `kvarn*`,
   `--kv-tail-tokens`, `--spec-draft-n-max`, `draft-mtp` (its `incompatible_params`); the
@@ -305,7 +321,9 @@ llama-server -m "<model>.gguf" -c 98304 -np 1 -ngl 99 -b 1024 -ub 256 \
 
 Console entry points: `start-llama.bat` (ik_llama, needs `MODEL_GGUF`; binary defaults to
 `ik_llama.cpp/versions/15dddc6/`), `start-beellama.bat` (KVarN preset — **its default binary
-path `v0.4.3-cuda-13.3` is not installed**, set `LLAMA_SERVER` to v0.4.5/v0.4.7 or install via
-the GUI), `stop-llama.bat`, `Launcher.vbs` / `python launcher.py` (GUI),
+path `v0.4.3-cuda-13.3` is not installed**, set `LLAMA_SERVER` to
+`beellama.cpp/versions/preview-v0.4.7-cuda-13.3` — the measured best for dense KVarN;
+v0.5.0 stable is 11% slower on decode and its preview is broken, see the MoE section),
+`stop-llama.bat`, `Launcher.vbs` / `python launcher.py` (GUI),
 `launch-hermes-llama.bat` (server + Hermes client), `setup-deps.bat` (pip install),
 `python scripts/smoke_test.py` (needs a running server), `python scripts/probe_hardware.py`.

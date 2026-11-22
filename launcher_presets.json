@@ -60,10 +60,10 @@
     "desc": "LEGACY Gemma-4 MoE quality variant: q5_0 KV with a 1024-token F16 precision tail (higher KV fidelity than q4_0) on BEE LLAMA. Slower than the tuned (Bee MoE) preset — kept for quality comparisons."
   },
   "Qwen3.6-35B-A3B (Bee MoE)": {
-    "params": "-c 98304 -np 1 -ngl 99 -fa on -t 5 -tb 6 -ctk q4_0 -ctv q4_0 -b 2048 -ub 512 --kv-unified --n-cpu-moe 21 --load-mode none --jinja --warmup --temp 1.0 --min-p 0.05 --top-p 0.95 --top-k 64 --reasoning off",
+    "params": "-c 65536 -np 1 -ngl 99 -fa on -t 5 -tb 6 -ctk q4_0 -ctv q4_0 -b 2048 -ub 512 --kv-unified --n-cpu-moe 27 --load-mode none --jinja --reasoning off --temp 1.0 --min-p 0.05 --top-p 0.95 --top-k 64",
     "host": "127.0.0.1",
     "port": "8888",
-    "desc": "MoE Qwen3.6-35B-A3B Q6_K (26.6 GB file, port 8888): experts of 21/40 layers on CPU. Measured 29.6 t/s tg / 420 t/s pp, 650 MB free. The PREFILL champion for prompt-heavy / long-context work; use the (MoE cache) variant for long chat generations."
+    "desc": "MoE Qwen3.6-35B-A3B UD-Q6_K_XL (32.6 GB, with the MTP layer), port 8888, 64K. Experts of 27/40 layers on CPU: measured 26.3 t/s tg / 232-269 t/s pp at 2-9K, 3185 MB free. The old -c 98304 + --n-cpu-moe 21 config SPILLED on this bigger file (9.2 t/s, 594 s load) - the VRAM edge moved with the file, so re-measure before changing the layer count. Prefill champion among the two Qwen presets; use the (MoE cache) one for decode."
   },
   "Gemma-4-26B-A4B (Bee MoE)": {
     "params": "-c 98304 -np 1 -ngl 99 -fa on -t 5 -tb 6 -ctk q4_0 -ctv q4_0 -b 2048 -ub 512 --kv-unified --n-cpu-moe 6 --load-mode none --jinja --warmup --temp 1.0 --min-p 0.05 --top-p 0.95 --top-k 64 --reasoning off",
@@ -72,10 +72,10 @@
     "desc": "MoE Gemma-4-26B-A4B heretic Q4_K_M (port 8888): experts of 6/30 layers on CPU. Measured 47.5 t/s tg / 1530 t/s pp — the PREFILL champion (fastest pp in the fleet). Use the (MoE cache) variant for long chat generations."
   },
   "Qwen3.6-35B-A3B (MoE cache)": {
-    "params": "-c 98304 -np 1 -ngl 99 -fa on -t 5 -tb 6 -ctk q4_0 -ctv q4_0 -b 2048 -ub 512 --kv-unified -cmoe --moe-cache-mib 11500 --load-mode none --jinja --warmup --temp 1.0 --min-p 0.05 --top-p 0.95 --top-k 64 --reasoning off",
+    "params": "-c 65536 -np 1 -ngl 99 -fa on -t 5 -tb 6 -ctk q4_0 -ctv q4_0 -b 2048 -ub 512 --kv-unified -cmoe --moe-cache-mib 11000 --load-mode none --jinja --reasoning off --temp 1.0 --min-p 0.05 --top-p 0.95 --top-k 64",
     "host": "127.0.0.1",
     "port": "8888",
-    "desc": "MoE Qwen3.6-35B-A3B Q6_K with the upstream expert cache: ALL experts in RAM (-cmoe) + 11.5 GB hot-expert VRAM cache. Measured 40.8 t/s steady decode (+38% vs Bee MoE) — best for CHAT/AGENTIC (long generations). Prefill drops to ~250 t/s: use (Bee MoE) for prompt-heavy work. First ~200 tokens run cold (~28 t/s). Needs an engine with the MoE expert cache: upstream >= b11541, or beellama >= v0.4.9 (rebased onto the cache 2026-10-25 — no --moe-cache-cpu-share there)."
+    "desc": "MoE Qwen3.6-35B-A3B UD-Q6_K_XL (32.6 GB, with the MTP layer), port 8888, 64K, needs upstream llama.cpp >= b11541: ALL experts in RAM (-cmoe) + 11 GB hot-expert VRAM cache. Measured 35.1 t/s steady decode / 198-233 t/s pp at 2-9K, 1301 MB free. Best decode of our Qwen presets on this file. Note: 40.8 t/s was the OLD smaller Q6_K file (26.6 GB); the bigger file reads more bytes per token, so the number is lower by design, not a regression."
   },
   "Gemma-4-26B-A4B (MoE cache)": {
     "params": "-c 98304 -np 1 -ngl 99 -fa on -t 5 -tb 6 -ctk q4_0 -ctv q4_0 -b 2048 -ub 512 --kv-unified -cmoe --moe-cache-mib 10500 --load-mode none --jinja --warmup --temp 1.0 --min-p 0.05 --top-p 0.95 --top-k 64 --reasoning off",

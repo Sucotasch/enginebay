@@ -757,3 +757,37 @@ above): non-expert 1.7 + KV 3.0 @96K + buffers ~0.7 = 5.4 GB used, ~10.2 GB left
 expert cache = **74% of the 13.76 GB expert pool resident** (vs ~48% for a Q6_K file and
 ~39% for Q8_0). Expected decode ballpark 45-60 t/s for Q4_0, ~18-22 t/s for Q8_0 - a
 gradient, not a cliff, exactly as the MoE reasoning predicts.
+
+## 11. L0xRE-BeeLLama-Low (2026-11-22) - a patched beellama, mostly kernels
+
+Repo: https://github.com/seanyourhighness/L0xRE-BeeLLama-Low (Cuda, 9 stars, pushed 2026-11-21).
+A 27B dense agent on a **12 GB RTX 3060** claiming 54.7/98.4 tok/s with 256K context, on
+Windows and Linux. What it actually is:
+
+- **Patches on top of beellama v0.4.7-dev** (`source/escha-v047-*.patch`, up to 554 KB):
+  custom GDN (gated delta net) kernels, "packed decode", fused SwiGLU, fused norm+gate,
+  f16 MMVF, plus `sm89-eligibility.patch`. Behaviour is switched by **environment variables**
+  (`ESCHA_*`, `L0XRE_INT8_PREFILL=1`), and it ships prebuilt `.cubin` kernels (sm_120 and
+  sm_89) with bridge `.dll`/`.so` libraries. Runtime pinned: beellama 0.4.7-dev build 6,
+  MSVC 19.44, **CUDA 13.0**.
+- **A measured sm_89 profile we can read for free**:
+  `tools/universal/r6-windows-sm89-4070ti-profile.json` (73 server args + 46 env vars) and
+  `docs/SM89-WINDOWS-CONFIG.md`. Their tested host was an RTX 4070 Ti **12 GB**, driver
+  616.64 - the closest documented sm_89 configuration we have. Measured 67.88 prose /
+  115.76 code tok/s (mean of two starts) at `-c 81920`.
+- Portable settings that differ from ours: `-t 2 -tb 6` (generation on two threads),
+  `-c 81920` (80K, not 96K), `-ctk kvarn4 -ctv kvarn4 --kv-tail-tokens 128` (tail 128, not
+  1024), `--spec-type draft-dflash --spec-draft-n-max 7` with a separate DFlash2 drafter
+  (`Qwen3.8-27B-DFlash2-Q4_K_M.gguf`, 1.14 GB, public at `z-lab/Qwen3.8-27B-DFlash2-GGUF`),
+  `-ot token_embd.*=CPU`, `--cache-ram 0`, `--no-op-offload --fit off --fit-target 768`,
+  and process affinity over all logical CPUs.
+- **Admission:** (a) Windows - yes, shipped zips for sm_86/sm_89/sm_120; (b) capability our
+  engines lack - yes, custom GDN/matvec kernels and INT8 prefill, which is where their speed
+  comes from; (c) manageable by the launcher - only as a separate pinned fork with its own
+  env-var contract and a CUDA 13.0 pin, not as a version drop-in.
+- **Verdict: not adopted; keep as a reference configuration.** The portable flags were NOT
+  measured here - the first attempt (2026-11-22) was invalidated by the dirty-start harness
+  bug (see AGENTS.md "Gotchas") and its numbers were withdrawn. Do not quote any
+  L0xRE-versus-us comparison until a run on the validated `bench_dense_engines.py` protocol
+  exists. The one thing worth taking immediately is their sm_89 profile as a checklist:
+  `-t 2`, 80K, kvarn4 + tail 128, dflash speculation, token embeddings on CPU.

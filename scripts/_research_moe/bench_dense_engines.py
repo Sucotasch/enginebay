@@ -31,8 +31,10 @@ MODEL = r"G:\Ai\Models\qwen3.8-27b-IQ4_XS\qwen3.8-27b-IQ4_XS-pure.gguf"
 ENGINES = {
     "bee047": REPO / "beellama.cpp" / "versions" / "preview-v0.4.7-cuda-13.3" / "llama-server.exe",
     "bee050": REPO / "beellama.cpp" / "versions" / "preview-v0.5.0-cuda-13.5" / "llama-server.exe",
+    "bee050s": REPO / "beellama.cpp" / "versions" / "v0.5.0-cuda-13.5" / "llama-server.exe",
     "b11541": REPO / "llama.cpp" / "versions" / "b11541-cuda-13.4" / "llama-server.exe",
     "b12366": REPO / "llama.cpp" / "versions" / "b12366-cuda-13.5" / "llama-server.exe",
+    "b12628": REPO / "llama.cpp" / "versions" / "b12628-cuda-13.5" / "llama-server.exe",
 }
 
 KVARN = ["-c", "98304", "-np", "1", "-ngl", "99", "-b", "1024", "-ub", "256",
@@ -53,8 +55,10 @@ UPSTREAM = ["-c", "98304", "-np", "1", "-ngl", "99", "-b", "2048", "-ub", "512",
 CONFIGS = [
     ("bee047/kvarn-pure", "bee047", KVARN),
     ("bee050/kvarn-pure", "bee050", KVARN),
+    ("bee050s/kvarn-pure", "bee050s", KVARN),
     ("b11541/upstream", "b11541", UPSTREAM),
     ("b12366/upstream", "b12366", UPSTREAM),
+    ("b12628/upstream", "b12628", UPSTREAM),
 ]
 
 PROMPTS = [

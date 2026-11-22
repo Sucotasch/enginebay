@@ -1,0 +1,5 @@
+{"label": "baseline", "extra": [], "ok": true, "tg_median": 36.32, "runs": [26.6, 36.2, 36.3, 38.7, 38.0], "free_mb": 1162}
+{"label": "mtp_n1", "extra": ["--spec-type", "draft-mtp", "--spec-draft-n-max", "1"], "ok": true, "tg_median": 32.71, "runs": [23.1, 32.7, 37.9, 36.7, 31.7], "free_mb": 596}
+{"label": "mtp_n2", "extra": ["--spec-type", "draft-mtp", "--spec-draft-n-max", "2"], "ok": true, "tg_median": 36.94, "runs": [23.2, 37.6, 36.9, 36.0, 37.7], "free_mb": 391}
+{"label": "mtp_n3", "extra": ["--spec-type", "draft-mtp", "--spec-draft-n-max", "3"], "ok": true, "tg_median": 36.83, "runs": [24.5, 36.8, 40.9, 36.9, 36.8], "free_mb": 277}
+{"label": "baseline_again", "extra": [], "ok": true, "tg_median": 36.06, "runs": [26.6, 36.9, 34.6, 36.1, 36.3], "free_mb": 937}

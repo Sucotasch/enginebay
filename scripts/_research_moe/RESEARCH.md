@@ -418,3 +418,196 @@ needle at that depth is retrieved inside a sane time budget.** Speed at 4K says 
   Ceilings need the offload share (`--offload-frac`) and the cache hit rate
   (`--cache-hit`); counting offloaded expert bytes at GPU bandwidth overstates the
   ceiling ~5x, which is how the first version of the script produced 108% "efficiency".
+
+## THIRD-PARTY ENGINES, measured 2026-11-22 (Strata 0.1.65, NInfer-all 2026-11-22.5)
+
+Both engines were installed and driven on this box. Neither gave a decode gain on the
+same model and context, and both are recorded here so the work is not repeated if we
+revisit them.
+
+### Strata (Niko1221/Strata) — same-file A/B against llama.cpp
+
+Model: `Qwen3.6-35B-A3B-UD-Q6_K_XL.gguf` (32.61 GB, **with** the MTP layer), 64K, 16 GB card.
+Strata loads a GGUF through `setup.py` (tokenizer extraction + run config, no weight pack)
+and serves through `strata.py serve --config <json>`.
+
+| Config | decode (median of 6) | prefill 2.3K / 4.5K / 9K | free VRAM |
+|---|---:|---|---:|
+| llama.cpp `--n-cpu-moe 21` | **9.15** (spill, 594 s load) | 36 / 39 / 44 | 171 MB |
+| llama.cpp `--n-cpu-moe 24` | 25.36 | 267 / 304 / 313 | 1113 MB |
+| llama.cpp `--n-cpu-moe 27` | 26.34 | 232 / 264 / 269 | 3185 MB |
+| llama.cpp `-cmoe --moe-cache-mib 11000` | **35.12** | 198 / 228 / 233 | 1301 MB |
+| **Strata** | 25.94 | **253 / 387 / 384** | 880 MB |
+
+- Same bytes, same context: llama.cpp is **+35% on decode**, Strata is **+27..65% on prefill**.
+- Long context on Strata: needle 3/3 at 11.8K and 23.5K tokens; prefill 253 / 387 / 384 at
+  3K / 6K / 12K and 281 at 23.5K.
+- **Strata needs its own model variants.** `setup.py` `SUPPORTED_GGUFS` accepts ISTA-DASLab
+  GSQ-RCO and Unsloth `UD-*`/`Q8_0` only, and `strata.exe` on Qwen3.6 dies with
+  `missing qwen35moe.nextn_predict_layers` unless the file carries the MTP layer
+  (`...-MTP-GGUF` 32.61 GB vs `...-GGUF` 31.84 GB, zero nextn tensors). `strata-inkling`
+  dies with `missing tensor loop_res_query.weight` on the mainline 24-block Inkling build;
+  it wants Unsloth's fork layout (48 visits). No flag skips either requirement
+  (`--mtp 0`, `--spec 0`, omitting `--mtp` all fail at load).
+- The rework that makes it run at all here (all scripted): a `sitecustomize` shim turning
+  `subprocess` pipes into files (without it GPU detection reports "no NVIDIA GPU found" on
+  a working card), `STRATA_ACL_POLICY=inherit`, path relocation off the user profile, the
+  engine component placed in `control/engine`, a manual pip bootstrap, and a
+  `pip_cuda_libs` skip. In a normal user session the pipes and the ACL check work, so
+  production needs only the path env + the pip bootstrap.
+- Verdict: **not adopted**. Slower on decode, needs a second copy of every model.
+
+### NInfer-all (iamwavecut/ninfer-all) — the only engine that made Inkling 64K usable
+
+Artifact: `WaveCut/Inkling-2-Mini-UD-IQ4_XS-NInfer-v3` `.ninfer` (16.49 GB, ready-made; the
+converter also reads both Inkling GGUF layouts, but NInfer **accepts only `.ninfer`
+artifacts** — verified: `NInfer accepts only .ninfer artifacts`).
+Server: `ninfer-serve <artifact> --model-id inkling-2-mini --max-context 65536
+--expert-residency host --host 127.0.0.1 --port 8099`.
+
+The Windows/WDDM host-expert hang we hit earlier is **fixed**: issue #357 documents it and
+PR #366 turns CUDA graphs off for that case; with 2026-11-22.5 the server starts in 11.6 s
+(`CUDA graphs ready | 2.7s`, `pinned host memory, cache 8598 MiB (1972 slots)`).
+
+| Depth | NInfer prefill | needle | llama.cpp prefill | llama.cpp needle |
+|---|---:|---|---:|---|
+| 3.5K | 1032 | — | 470 | — |
+| 7K | 1115 | — | 443 | — |
+| 13.6K | 780 | 3/3 | 382 | 3/3 |
+| 27.2K | 939 | 3/3 | — | — |
+| **49K (75%)** | **1072** (45.7 s) | **3/3** | **34.6** (1413 s = 23.5 min) | **3/3** |
+
+- decode: NInfer 32.28 t/s median (27.2-38.2) vs llama.cpp 31.4 — **parity**.
+- KV: mxfp8, 1754 MiB at 64K; runtime 12.8 GiB; DSpark drafter active (3 layers, up to 3
+  drafts a round).
+- Verdict: **not adopted as an engine** — it needs its own artifact format, and the
+  advantage is one model's prefill on a two-day-old llama.cpp implementation
+  (llama.cpp Inkling support landed 2026-11-20; 53 inkling issues/PRs in two days, among
+  them #32752 "build mask in chunks" (prefill), #32755 "garbage output when loop-layer
+  experts run on CPU with long prompts", #32773 "DSpark: measured fixes for 16 GB cards").
+- **Re-test trigger:** when #32752/#32755 close, repeat the 49K needle on the newest
+  llama.cpp build; if prefill reaches ~1000 t/s, NInfer has nothing left to offer.
+
+### Correction to earlier numbers
+The 208 t/s "prefill at 14K" in the section above was measured with `-c 98304` (96K KV) in
+a ladder that ran several prompts first; at `-c 65536` the same model does **382 t/s at
+13.6K** with a correct answer (3/3). Depth and KV size both matter, so quote the context.
+
+**The 49K measurement, in full (2026-11-22, 64K context, both correct):**
+llama.cpp b12628 prefilled 48,957 tokens in **1413 s (34.6 t/s)** and answered 3/3;
+NInfer prefilled the same text in **45.7 s (1072 t/s)**, also 3/3. So llama.cpp is not
+incapable at 64K on this model - it is **31x slower**, and the collapse with depth is real
+(382 t/s at 13.6K -> 34.6 t/s at 49K, an 11x drop over 3.6x tokens). An earlier run at
+-c 98304 did not finish a 51K prompt in 30 minutes at all, which is why the 96K number
+must not be quoted as if it were 64K.
+
+### The MTP layer is embedded but buys nothing (2026-11-22)
+UD-Q6_K_XL from unsloth/Qwen3.6-35B-A3B-MTP-GGUF carries 
+extn_predict_layers, so
+llama.cpp b12628 can use it as its own drafter (--spec-type draft-mtp). Measured on the
+same file and cache: baseline **36.42 t/s** median of 4, with draft-mtp --spec-draft-n-max 2
+**37.21 t/s** - +2%, inside the noise. So the bigger file's decode cost (~36 vs 40.8 on the
+old 26.6 GB Q6_K) is NOT recoverable through MTP speculation; it is the price of one file
+that works in llama.cpp, beellama and Strata alike.
+
+### MTP sweep, done properly (2026-11-22)
+Same file (`UD-Q6_K_XL` with the inline MTP layer), same cache, 5 reps of 256 tokens per
+config, baseline measured twice to expose drift:
+
+| Config | median t/s | vs baseline |
+|---|---:|---:|
+| baseline | 36.32 | — |
+| `draft-mtp --spec-draft-n-max 1` | 32.71 | **-9.9%** |
+| `draft-mtp --spec-draft-n-max 2` | 36.94 | +1.7% |
+| `draft-mtp --spec-draft-n-max 3` | 36.83 | +1.4% |
+| baseline again | 36.06 | -0.7% (drift) |
+
+The two baselines differ by 0.7%, so the +1.4..1.7% of n=2/3 is inside the noise: **the
+inline MTP layer buys nothing on this box**, and n=1 costs 10%. The old "24-27 t/s with MTP"
+was an *external* drafter (`mtp-*.gguf`) on a different file. Presets stay without
+`--spec-type draft-mtp`; the layer is in the file only because Unsloth's `...-MTP-GGUF` is
+where this quant lives (and Strata refuses a Qwen3.6 file without it).
+
+### beellama has lost its niche on this card (2026-11-22)
+Dense Qwen3.8-27B IQ4_XS, the SAME file, beellama v0.4.7 (KVarN5/KVarN4 + 1024-token tail)
+against upstream b12628 (q4_0 KV):
+
+| Engine (32K, same file) | decode | prefill | free |
+|---|---:|---:|---:|
+| beellama v0.4.7 KVarN (what we had) | 33.14 | 1159.0 | 1251 MB |
+| beellama preview-v0.5.0 KVarN | 33.77 | 1285.9 | 1229 MB |
+| beellama **v0.5.0 stable** KVarN | 33.74 | **1307.4** | 1220 MB |
+| **upstream b12628 q4_0** | **36.18** | **1626.7** | 1275 MB |
+
+At 96K both engines sit at the VRAM edge and beellama collapses (v0.4.7: 6.77 tg /
+27.4 pp / 153 MB free vs upstream 12.99 / 173.7 / 80 MB), so KVarN does not rescue long
+context either.
+
+**The v0.5.0 prefill regression was in the PREVIEW, not the release.** Stable v0.5.0
+(2026-11-18) prefills **+12.8%** faster than v0.4.7 (1307.4 vs 1159.0) and decodes +1.8%,
+so the historical pattern repeated: the preview was slower than the release, and the release
+fixed it. Updating the beellama binary is therefore worthwhile IF the engine stays in use -
+but it still loses to upstream by +7.2% decode and +24.4% prefill on this card, and KVarN
+saves almost no VRAM at 32K (1220 vs 1275 MB free).
+
+At 32K, where neither engine is against the wall, upstream wins outright: **-6.9% decode
+and -25.9% prefill for beellama**. At 96K both are at the VRAM edge and beellama is far
+worse, so KVarN does not rescue long context either. Our dense 96K reference stays
+ik_llama with IQ4_KT/KS at **35.9 t/s**, which is a different (trellis) quant only ik_llama
+can read. Consequence: keep the beellama binary, but its presets are **legacy** - do not
+extend them, and point dense 96K work at ik_llama.
+
+### REPRODUCTION RUN, 2026-11-22 late evening - the reference numbers hold
+
+The whole dense table above was re-run with the SAME harness (`bench_dense_engines.py`),
+the SAME model (`qwen3.8-27b-IQ4_XS-pure.gguf`), 96K, and the harness's own 23-second gap
+between configs. Result: the recorded numbers reproduce, and one row does not.
+
+| Config | tg | pp | recorded |
+|---|---:|---:|---|
+| beellama v0.4.7 KVarN | **25.37** | **1025.7** | 23.03 / 1032.7 -> reproduces |
+| beellama preview-v0.5.0 KVarN | 12.58 | 726.9 | 23.29 / 836.5 -> **does NOT reproduce** |
+| beellama v0.5.0 stable KVarN | 22.59 | 1004.3 | not measured before |
+| upstream b11541 | 12.66 | 823.3 | 12.93 / 861.7 -> reproduces |
+| upstream b12366 | 13.00 | 923.8 | 13.42 / 926.8 -> reproduces (pp exact) |
+| upstream b12628 | 12.78 | 890.1 | new |
+
+- **v0.4.7 stays the dense KVarN build.** v0.5.0 stable is -11% decode at parity prefill;
+  the preview collapses to half speed. The old "preview 23.29" row was wrong (either
+  mislabelled or measured on a dirty start) - treat it as withdrawn.
+- **beellama's dense niche is real**: ~2x upstream decode (25.37 vs 12.78) at 96K on the
+  same file and params. This is the KVarN KV win, and it is why the preset exists.
+- The earlier "collapsed" numbers in this file (5.2 t/s / 33 pp) were dirty starts after a
+  kill, not the machine: see the AGENTS.md gotcha. Do not quote them.
+
+### Dense 27B at 96K, with each engine's SHIPPED preset params (2026-11-22)
+
+A like-for-like argv is not a like-for-like comparison here: the upstream preset offloads
+8 FFN layers to the CPU (`--override-tensor "blk\.(6|14|22|30|38|46|54|62)\.ffn_.*=CPU"`)
+because 96K does not otherwise fit, while beellama's KVarN preset keeps the whole model in
+VRAM. Measured on the same file (`qwen3.8-27b-IQ4_XS-pure.gguf`, 13.54 GB), 96K, 4 decode
+reps of 256 tokens, then one 10.9K-token prefill:
+
+| Config | decode | prefill (10.9K) | free VRAM |
+|---|---:|---:|---:|
+| beellama v0.4.7 KVarN | 6.40 | 28.3 | 237 MB |
+| **beellama v0.5.0 stable KVarN** | **8.38** | **71.9** | 208 MB |
+| **upstream b12628, 8 FFN on CPU** | **16.03** | **1096.5** | 883 MB |
+
+- **The v0.5.0 upgrade is worth it at our real context too**: +31% decode and +154% prefill
+  over v0.4.7 at 96K, so the preview regression conclusion holds at 64K/96K.
+- **KVarN is no longer a win at 96K**: 71.9 t/s prefill against upstream's 1096 is a 15x
+  gap, which disqualifies it for agent prompts. Upstream with 8 CPU FFN layers also decodes
+  twice as fast (16.03 vs 8.38).
+- **The low absolute numbers were a HARNESS bug, not the machine** (corrected 2026-11-22,
+  later the same evening). Every collapsed run had started 5-6 seconds after the previous
+  server was killed: 	erminate() removes the process, WDDM releases the VRAM later, and the
+  next server then spills from the first token. The same config measured 16.03 t/s / 1096 pp
+  with 883 MB free and 5.22 / 33.2 with 174 MB free - the difference was the start, not the
+  engine. Hardware, environment and models did not change. Rule now in AGENTS.md: before a
+  launch wait until the PID is gone AND free VRAM is back to its baseline.
+  The 10.9K-vs-4.2K prefill prompt difference is still real and must be quoted with the number.
+
+**Dense verdict update:** `Bee KVarN` presets stay legacy - at 96K they lose to upstream
+with 8 CPU FFN layers, and ik_llama + IQ4_KT (35.9 t/s, whole model in VRAM) remains the
+dense reference.

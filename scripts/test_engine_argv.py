@@ -1,0 +1,61 @@
+"""Golden test for the llama-server argv shape every engine uses.
+
+The three engines (llama.cpp, beellama.cpp, ik_llama.cpp) all launch through
+`default_engine_argv()`. This locks the exact shape so an engine-specific experiment
+cannot silently change how the others start.
+
+Run: python scripts/test_engine_argv.py
+"""
+import os
+import shlex
+import sys
+from pathlib import Path
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO))
+
+import launcher  # noqa: E402
+
+fails = []
+
+
+def check(name, cond, detail=""):
+    print(("PASS " if cond else "FAIL ") + name + (" — " + str(detail) if detail else ""))
+    if not cond:
+        fails.append(name)
+
+
+params = ("-c 98304 -ngl 99 -b 2048 --kv-unified --cache-type-k q4_0 "
+          "--flash-attn on --temp 1.0")
+argv = launcher.default_engine_argv(r"C:\bin\llama-server.exe", r"G:\m\x.gguf",
+                                    params, "127.0.0.1", "8080")
+
+check("argv starts with the binary and -m",
+      argv[:3] == [r"C:\bin\llama-server.exe", "-m", r"G:\m\x.gguf"], argv[:3])
+check("host/port/alias keep their order and values",
+      argv[3:9] == ["--host", "127.0.0.1", "--port", "8080", "--alias", "Local Model"],
+      argv[3:9])
+check("params are appended verbatim after the alias",
+      argv[9:] == shlex.split(params, posix=True), argv[9:])
+check("empty params add nothing",
+      launcher.default_engine_argv("s", "m.gguf", "", "h", "1")[9:] == [])
+# the builder must run params through resolve_param_paths (that is where relative
+# jinja/template paths become absolute); assert it is called, not what it does
+_called = {}
+_real = launcher.resolve_param_paths
+launcher.resolve_param_paths = lambda s: (_called.setdefault("s", s), _real(s))[1]
+launcher.default_engine_argv("s", "m.gguf", "--temp 1.0", "h", "1")
+launcher.resolve_param_paths = _real
+check("params go through resolve_param_paths", _called.get("s") == "--temp 1.0", _called)
+
+# registry: the three engines, nothing else
+check("exactly the three llama.cpp-family engines are registered",
+      sorted(launcher.ENGINES) == ["beellama.cpp", "ik_llama.cpp", "llama.cpp"],
+      sorted(launcher.ENGINES))
+check("no engine carries half-finished launch hooks",
+      all(not ({"build_argv", "env", "prepare_argv", "entry_rel"} & set(v))
+          for v in launcher.ENGINES.values()))
+
+print("\n" + ("ALL OK" if not fails else f"FAILURES ({len(fails)}): {fails}"))
+sys.exit(1 if fails else 0)
