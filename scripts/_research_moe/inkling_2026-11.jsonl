@@ -14,3 +14,4 @@
 {"label": "96k_ncmoe6_c0", "ctx": 98304, "ncmoe": 6, "cache_mib": 0, "batch": 2048, "ubatch": 512, "load_s": 13, "free_mb": 232, "ok": true, "tg": 32.29, "runs": [33.15, 31.43], "pp": 621.5}
 {"label": "96k_ncmoe4_c0", "ctx": 98304, "ncmoe": 4, "cache_mib": 0, "batch": 2048, "ubatch": 512, "load_s": 13, "free_mb": 132, "ok": true, "tg": 7.03, "runs": [7.61, 6.44], "pp": 5.7}
 {"label": "96k_ncmoe8_c0_ub1024", "ctx": 98304, "ncmoe": 8, "cache_mib": 0, "batch": 2048, "ubatch": 1024, "load_s": 13, "free_mb": 179, "ok": true, "tg": 23.33, "runs": [23.93, 22.73], "pp": 452.8}
+{"label": "32k_ncmoe6", "ctx": 32768, "ncmoe": 6, "cache_mib": 0, "batch": 2048, "ubatch": 512, "load_s": 11, "free_mb": 231, "ok": true, "tg": 31.44, "runs": [32.0, 30.88], "pp": 620.7}

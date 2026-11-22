@@ -84,9 +84,9 @@
     "desc": "MoE Gemma-4-26B-A4B heretic Q4_K_M with the upstream expert cache: ALL experts in RAM + 10.5 GB cache. Measured 72.2 t/s steady decode (+52% vs Bee MoE, peak 74.7) — the DECODE champion; best for chat/agentic. Prefill ~1101 t/s. First ~200 tokens run cold (~46 t/s). Needs an engine with the MoE expert cache: upstream >= b11541, or beellama >= v0.4.9 (rebased onto the cache 2026-10-25 — no --moe-cache-cpu-share there)."
   },
   "Inkling 2 Mini (MoE)": {
-    "params": "-c 98304 -np 1 -ngl 99 -fa on -t 5 -tb 6 -b 2048 -ub 512 --cache-type-k f16 --cache-type-v f16 --kv-unified --n-cpu-moe 6 --load-mode none --jinja --temp 1.0 --min-p 0.05 --top-p 0.95 --top-k 64",
+    "params": "-c 32768 -np 1 -ngl 99 -fa on -t 5 -tb 6 -b 2048 -ub 512 --cache-type-k f16 --cache-type-v f16 --kv-unified --n-cpu-moe 6 --load-mode none --jinja --temp 1.0 --min-p 0.05 --top-p 0.95 --top-k 64",
     "host": "127.0.0.1",
     "port": "8888",
-    "desc": "Looped 26B MoE (3.4B active, 48 layer visits) by Thinking Machines. Measured under ordinary desktop load (100-tab browser + playing video): 30.3 t/s decode (min 29.7 over 3 reps) and ~550 t/s prefill at 96K, worst free VRAM 46 MB with no spill. Strongest coding/agentic model in our class: SWEBench Pro v2 Hard 77.9 / DeepSWE 48.2 vs 73.8 / 42.2 for Qwen3.8-27B. REQUIRES llama.cpp >= b12600 (arch inkling2_loop; b12628 installed) and f16 KV - quantized KV costs MORE VRAM and is slower on this model. ncmoe 6 is the VRAM-edge optimum: 4 spills (7 t/s). No DSpark drafter yet (shape mismatch with this GGUF)."
+    "desc": "Looped 26B MoE (3.4B active, 48 layer visits) by Thinking Machines. 32K is the HONEST limit on this box: prefill is quadratic in depth (3.5K 470 t/s, 7K 443, 14K 208, and a 51K prompt did not finish in 30 min), so 96K is unreachable here. At 32K with f16 KV: 31.4 t/s decode under ordinary desktop load (100-tab browser + playing video). Strongest coding/agentic model in our class (SWEBench Pro v2 Hard 77.9 / DeepSWE 48.2 vs 73.8 / 42.2 for Qwen3.8-27B) - use it for tough short-context work, not for huge documents. REQUIRES llama.cpp >= b12600 (arch inkling2_loop; b12628 installed) and f16 KV: quantized KV costs MORE VRAM and is slower on this model. --n-cpu-moe 6 is the VRAM-edge optimum (4 spills: 7 t/s). No DSpark drafter yet (shape mismatch with this GGUF)."
   }
 }

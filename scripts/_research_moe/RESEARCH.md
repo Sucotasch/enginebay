@@ -385,3 +385,36 @@ free VRAM sampled every second DURING generation:
   versus our Qwen3.6-35B-A3B (Bee MoE) preset at 29.6 / 420 measured in the same
   conditions. Inkling wins on both axes and is the stronger coding/agentic model, so it
   earns a preset; the cost is a 2-day-old model, no DSpark, and ~50 MB of spare VRAM.
+
+### Prefill collapses with depth - so 96K was a lie (2026-11-22)
+
+The needle test (three codes at 20/55/90% depth) did not finish a 51.6K-token prompt
+inside a 30-minute budget, which contradicts the 620 t/s measured on a 4.2K prompt.
+Measured the curve instead of extrapolating, one server session, unique prefix per
+prompt so the prompt cache could not help (`scripts/_research_moe/prefill_curve.py`):
+
+| Prompt | Prefill |
+|---:|---:|
+| 3 527 tok | 470.5 t/s |
+| 7 055 tok | 443.3 t/s |
+| 14 111 tok | **207.6 t/s** (44% of the shallow rate) |
+
+The decay is quadratic (2x tokens -> ~4.3x time between 7K and 14K), which is what the
+attention term plus CPU-computed experts (6 of 24 layers at `--n-cpu-moe 6`) does on a
+2014 6-core. Practical consequence: **a 96K prompt on this box would take hours**, so the
+Inkling preset is set to **`-c 32768`** (which measured 31.4 t/s decode, the same as 96K
+within noise) and its description says so plainly. The model is for tough short-context
+work, not for huge documents; a 1M-token marketing context is unreachable here.
+
+General rule added to the measurement protocol: **a context length is only real if a
+needle at that depth is retrieved inside a sane time budget.** Speed at 4K says nothing.
+
+### Gates now required before a preset is called good
+- `scripts/test_longctx_needle.py` - three codes at 20/55/90% depth, exact match
+  (default 25% of ctx, `--timeout` for slow prefill).
+- `scripts/qa_modified_model.py` - math / code-compile / MCQ + determinism + loop
+  detection, for any heretic/abliterated/uncensored file (the ingine release's protocol).
+- `scripts/ceiling.py` - measured vs theoretical ceiling, so a number has a denominator.
+  Ceilings need the offload share (`--offload-frac`) and the cache hit rate
+  (`--cache-hit`); counting offloaded expert bytes at GPU bandwidth overstates the
+  ceiling ~5x, which is how the first version of the script produced 108% "efficiency".

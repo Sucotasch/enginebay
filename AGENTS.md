@@ -84,11 +84,15 @@ expert layer wide.
 | Gemma-4-26B-A4B Q4_K_M | `(Bee MoE)` | `--n-cpu-moe 6`/30, same base | 47.5 t/s | 1530 t/s | 660 MB |
 | Qwen3.6-35B-A3B Q6_K | `(MoE cache)` | `-cmoe --moe-cache-mib 11500` | **40.8** warm | ~250 | 1043 MB |
 | Gemma-4-26B-A4B Q4_K_M | `(MoE cache)` | `-cmoe --moe-cache-mib 10500` | **72.2** warm | ~1101 | 1006 MB |
-| Inkling 2 Mini Q4_0/Q8_0 | `(MoE)` | `--n-cpu-moe 6`/24, **f16 KV**, 96K | **30.3** (min 29.7) | ~550 (min 450) | 46 MB worst |
+| Inkling 2 Mini Q4_0/Q8_0 | `(MoE)` | `--n-cpu-moe 6`/24, **f16 KV**, **32K** | **31.4** | ~550 (min 450) | 231 MB |
 
 - **Inkling 2 Mini (loop-MoE, `inkling2_loop`) — preset `(MoE)`, engine b12628.** Our
   VRAM-edge law applies unchanged, and the MoE **cache is the wrong tool here**: with a
-  13.76 GB expert pool, holding 18 of 24 expert layers on the GPU beats caching. Measured
+  13.76 GB expert pool, holding 18 of 24 expert layers on the GPU beats caching.
+  **Prefill is quadratic in depth on this box** (3.5K 470 t/s, 7K 443, 14K 208, and a
+  51K prompt did not finish in 30 minutes), so the preset ships **`-c 32768`**: 96K is
+  reachable on paper and unreachable in practice — the 1M-token marketing context is
+  three orders of magnitude away here. Measured
   ladder at 96K under real desktop load: `--n-cpu-moe` 24+`-cmoe`+cache10G = 17.1/12.7;
   12 = 11.2/457.8; 10 = 18.5/524.4; 8 = 23.6/572.7; **6 = 32.3/621.5**; 4 = 7.0/5.7 (spill,
   cliff is one layer wide). Use **f16 KV** for this model — quantized KV costs MORE VRAM and
@@ -134,6 +138,39 @@ Upstream and beellama ship a router server; **ik_llama has none of it**. Flags:
 option names **without** leading dashes (`ctx-size`, `n-cpu-moe`), shared values in `[*]`,
 CLI overrides preset, never put `hf-token` in a preset. Observed live: the router also
 publishes unrelated local-HF-cache entries — scope with `--models-dir`/`dedup-cache-models`.
+
+## Measurement protocol (adopted 2026-11-22 from the inference-optimisation skill)
+
+Our old habit was two samples and a coin-flip verdict. That produced at least three
+wrong conclusions in one week (Inkling "16.5 vs 23", prefill "12.7 vs 27.8", v0.5.0
+"tg equal"). Rules from now on:
+
+- **Ceiling first.** `python scripts/ceiling.py` computes the decode ceiling from
+  bytes-per-token and the *measured* bandwidth, and the prefill ceiling from
+  TFLOPS×MFU. Report `measured / ceiling`, not a bare t/s. Ceilings need the
+  offload share: `--offload-frac N/blocks` plus `--host-bandwidth` (PCIe ~25 GB/s;
+  CPU-computed experts are slower) and `--cache-hit` for `--moe-cache-mib`.
+  Current standings: Qwen Bee MoE 29.6 of 46.0 (64%), Qwen cache 40.8 of 75.3
+  (54%), Inkling ncmoe6 30.3 of 71.9 (42%), Inkling cache 17.1 of 71.9 (24%).
+- **Noise is ±5–10%.** Take ≥6 samples and use the median; interleave
+  control → candidate → control and compare a candidate only with its neighbours
+  (the same config measured 53.8 and 49.5 an hour apart on the reference box).
+  Never force-kill a server mid-batch before measuring: drain first.
+- **Never publish a cache-hit prefill as prefill.** Use a cold, unique prompt
+  (random prefix) unless cache hits are the thing being measured.
+- **Count tokens from `usage`, never from streamed chunks** — with speculative
+  decoding one chunk carries several tokens.
+- **A preset is only "good" after the gates, not after the speed run:**
+  `scripts/test_longctx_needle.py` (three codes planted at 20/55/90% depth, exact
+  match required) and, for any heretic/abliterated/uncensored file,
+  `scripts/qa_modified_model.py` (math/code-compile/mcq + determinism + loop
+  detection). Speed without retrieval is worthless; an edit that cannot do
+  arithmetic is damaged.
+- **Output sanity is mandatory:** flag looping (repeated 8-word shingles),
+  failed requests, and answers that ignore the question. A 117 tok/s "record"
+  was once a model emitting a numbered list in a loop.
+- **Log every run** to a `.jsonl` line (we already do) with the flags above, and
+  never rerun a rejected experiment without a new reason.
 
 ## VRAM guard, DLL diagnostics, Model Library (launcher internals)
 

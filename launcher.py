@@ -1181,6 +1181,7 @@ class LLMLauncher(QMainWindow):
         self.installed_versions: list[dict] = []
         self.vram_baseline_mb: int | None = None  # used VRAM before launch (PDH)
         self._server_ready = False                 # got "listening on" this launch
+        self._server_busy = False                  # a request is in flight (log-tracked)
         self._launch_model: str | None = None      # for post-load VRAM recording
         self._launch_params: str | None = None
         self._launch_engine: str | None = None
@@ -2464,6 +2465,21 @@ class LLMLauncher(QMainWindow):
         """
         proc = self.process
         if proc and proc.pid:
+            # Drain first (up to 20 s): killing a server mid-prefill has faulted
+            # GPU drivers. We cannot abort a request we did not proxy, so wait for
+            # the slot to be released, then stop.
+            if self._server_busy:
+                self._log("Draining: a request is in flight, waiting up to 20 s...")
+                deadline = time.time() + 20
+                while time.time() < deadline and self._server_busy:
+                    try:
+                        if proc.poll() is not None:
+                            break
+                    except Exception:
+                        break
+                    time.sleep(0.25)
+                if self._server_busy:
+                    self._log("Drain timed out - stopping anyway")
             for _ in range(5):
                 try:
                     r = subprocess.run(
@@ -2535,6 +2551,14 @@ class LLMLauncher(QMainWindow):
                 text = line.decode("utf-8", errors="replace").rstrip()
                 if text:
                     self._log_signal.emit(text)
+                    # Track whether a request is in flight, so Stop can drain
+                    # instead of force-killing mid-batch (a forced stop during a
+                    # long prefill has faulted GPU drivers - inference-
+                    # optimisation skill, references/gotchas.md).
+                    if "prompt processing" in text or "processing task" in text:
+                        self._server_busy = True
+                    elif "release:" in text or "stop processing" in text:
+                        self._server_busy = False
                     if (not vram_fired and self._launch_model
                             and self._is_model_loaded_line(text)):
                         vram_fired = True
