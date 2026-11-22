@@ -15,6 +15,11 @@ CASES = [
     (r"G:\Ai\lmstudio-community\Qwen3.6-35B-A3B-GGUF\Qwen3.6-35B-A3B-Q6_K.gguf", True),
     (r"G:\Ai\Models\Gemma Heretic\gemma-4-26b-a4b-it-heretic.q4_k_m.gguf", True),
     (r"G:\Ai\Models\qwen3.8-27b-IQ4_XS\qwen3.8-27b-IQ4_XS-pure.gguf", False),
+    # Inkling 2 Mini: size_label is "128x1.8B" (not NNB-AxB) and the expert count
+    # lives at "inkling2_loop.expert_count" AFTER context_length, i.e. past the
+    # reader's early exit. Regression for both bugs (2026-11-22).
+    (r"G:\Ai\Models\Inkling-2-Mini-Uncensored-Q4_0-Q8_0.gguf"
+     r"\Inkling-2-Mini-Uncensored-Q4_0-Q8_0.gguf", True),
 ]
 
 

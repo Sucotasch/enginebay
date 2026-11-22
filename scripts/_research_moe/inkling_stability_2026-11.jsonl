@@ -1,0 +1,6 @@
+{"label": "rep1_ncmoe6", "ncmoe": 6, "ok": true, "load_s": 49, "tg": 29.68, "runs": [30.06, 29.3], "pp": 449.9, "free_min": 102, "free_max": 236, "free_mean": 147}
+{"label": "rep2_ncmoe8", "ncmoe": 8, "ok": true, "load_s": 51, "tg": 24.05, "runs": [24.65, 23.45], "pp": 577.2, "free_min": 134, "free_max": 229, "free_mean": 153}
+{"label": "rep3_ncmoe8", "ncmoe": 8, "ok": true, "load_s": 56, "tg": 21.34, "runs": [21.24, 21.43], "pp": 569.6, "free_min": 80, "free_max": 231, "free_mean": 112}
+{"label": "rep4_ncmoe6", "ncmoe": 6, "ok": true, "load_s": 47, "tg": 29.82, "runs": [32.32, 27.33], "pp": 588.7, "free_min": 46, "free_max": 166, "free_mean": 82}
+{"label": "rep5_ncmoe6", "ncmoe": 6, "ok": true, "load_s": 45, "tg": 31.43, "runs": [31.9, 30.97], "pp": 615.6, "free_min": 53, "free_max": 133, "free_mean": 73}
+{"label": "rep6_ncmoe8", "ncmoe": 8, "ok": true, "load_s": 51, "tg": 23.61, "runs": [23.97, 23.25], "pp": 568.1, "free_min": 48, "free_max": 157, "free_mean": 75}

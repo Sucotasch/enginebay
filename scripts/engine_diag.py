@@ -805,6 +805,13 @@ def gguf_metadata(path) -> dict:
             # tokenizer arrays at the header tail cost seconds on HDDs and
             # hold nothing we display. file_type may be absent (ik-quant
             # builds often skip it), so it never gates the exit.
+            #
+            # The exit is NOT immediate: MoE detection needs the expert count,
+            # and that key sits after context_length in some models (Inkling 2
+            # Mini declares it as "inkling2_loop.expert_count"). Wait for it,
+            # but only for a bounded grace window of further keys, so a dense
+            # model still exits promptly and never walks the tokenizer arrays.
+            grace: int | None = None
             for _ in range(kv_count):
                 key = s()
                 vt = u(4)
@@ -838,7 +845,15 @@ def gguf_metadata(path) -> dict:
                     arch = val
                 if (arch is not None and "general.name" in kv
                         and kv.get(f"{arch}.context_length") is not None):
-                    break
+                    has_experts = (kv.get(f"{arch}.expert_count") is not None
+                                   or kv.get("general.expert_count") is not None)
+                    if has_experts:
+                        break
+                    if grace is None:
+                        grace = 32
+                    grace -= 1
+                    if grace < 0:
+                        break
 
             arch = kv.get("general.architecture")
             out["ok"] = True
@@ -865,10 +880,19 @@ def gguf_metadata(path) -> dict:
             if isinstance(out["size_label"], str) and re.match(
                     r"^\d+(?:\.\d+)?[BbMm]-A\d+(?:\.\d+)?[BbMm]$", out["size_label"]):
                 moe = True
-            ec = kv.get("general.expert_count")
-            if isinstance(ec, int) and ec > 0:
-                moe = True
+            # The per-arch key is the reliable one: a model may label itself
+            # differently (Inkling 2 Mini declares size_label "128x1.8B", i.e.
+            # 128 experts x 1.8B, not NNB-AxB) while still exposing the count as
+            # "<arch>.expert_count". Check both spellings — general.expert_count
+            # is not written by every converter.
+            experts = 0
+            for key in (f"{arch}.expert_count", "general.expert_count"):
+                ec = kv.get(key)
+                if isinstance(ec, int) and ec > 0:
+                    experts = max(experts, ec)
+                    moe = True
             out["moe"] = moe
+            out["experts"] = experts or None
             return out
     except Exception:
         return {}
@@ -915,7 +939,7 @@ def main() -> int:
                   file=sys.stderr)
             return 1
         for k in ("arch", "name", "size_label", "quant", "ctx", "blocks",
-                  "tensors", "version", "moe"):
+                  "tensors", "version", "moe", "experts"):
             if m.get(k) is not None:
                 print(f"{k:12s} = {m[k]}")
         return 0

@@ -84,10 +84,26 @@ expert layer wide.
 | Gemma-4-26B-A4B Q4_K_M | `(Bee MoE)` | `--n-cpu-moe 6`/30, same base | 47.5 t/s | 1530 t/s | 660 MB |
 | Qwen3.6-35B-A3B Q6_K | `(MoE cache)` | `-cmoe --moe-cache-mib 11500` | **40.8** warm | ~250 | 1043 MB |
 | Gemma-4-26B-A4B Q4_K_M | `(MoE cache)` | `-cmoe --moe-cache-mib 10500` | **72.2** warm | ~1101 | 1006 MB |
+| Inkling 2 Mini Q4_0/Q8_0 | `(MoE)` | `--n-cpu-moe 6`/24, **f16 KV**, 96K | **30.3** (min 29.7) | ~550 (min 450) | 46 MB worst |
 
-- **`--n-cpu-moe N` moves the FIRST N layers' experts to CPU in both beellama and upstream**
-  (source-verified: `llm_ffn_block_regex()` builds `blk\.0..N-1`). The opposite claim in
-  `dev_guide.md` §4b is **stale** — trust this.
+- **Inkling 2 Mini (loop-MoE, `inkling2_loop`) — preset `(MoE)`, engine b12628.** Our
+  VRAM-edge law applies unchanged, and the MoE **cache is the wrong tool here**: with a
+  13.76 GB expert pool, holding 18 of 24 expert layers on the GPU beats caching. Measured
+  ladder at 96K under real desktop load: `--n-cpu-moe` 24+`-cmoe`+cache10G = 17.1/12.7;
+  12 = 11.2/457.8; 10 = 18.5/524.4; 8 = 23.6/572.7; **6 = 32.3/621.5**; 4 = 7.0/5.7 (spill,
+  cliff is one layer wide). Use **f16 KV** for this model — quantized KV costs MORE VRAM and
+  is slower (r/LocalLLaMA measurement; the model also ships FP8/MXFP8 weights). DSpark the
+  drafter does not load (`markov_w1` expects 200 058 rows, our GGUF has 201 024). Requires
+  llama.cpp **≥ b12600**; `llama.cpp/versions/b12628-cuda-13.5/` is installed (CUDA DLLs
+  copied from b12366 — same 13.5 runtime). Quality rationale: it leads Qwen3.8-27B on most
+  coding/agentic benchmarks (SWEBench Pro v2 Hard 77.9 vs 73.8, DeepSWE 48.2 vs 42.2) —
+  the preset exists for quality, not speed.
+- **MoE detection must read `{arch}.expert_count`.** Inkling declares
+  `size_label = "128x1.8B"` (not `NNB-AxB`) and puts the count at
+  `inkling2_loop.expert_count`, which sits AFTER `context_length` — i.e. past the GGUF
+  reader's early exit. Both were real bugs (a 13.6 GB MoE file got a red dot); fixed in
+  `engine_diag.gguf_metadata` with a 32-key grace window, regression in
+  `scripts/test_gguf_moe.py`.
 - **Measured negatives, do not retry blindly:** MTP draft on the A3B (24–27 t/s always);
   KVarN cache on MoE archs; `-ub 1024` at the edge (10.9 t/s, spill); `-t 6` (25.2 vs 29.0 at
   `-t 5` — the 6th thread starves the GPU driver, keep `-t 5 -tb 6`); blade-edge configs with

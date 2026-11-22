@@ -26,6 +26,15 @@ the GPU — only misses upload over PCIe. With all experts in RAM (`-cmoe`) plus
 "(MoE cache)" ship for chat/agentic workloads; the "(Bee MoE)" presets remain
 prefill champions. Requires the upstream engine (beellama has no cache yet).
 
+**Inkling 2 Mini (2026-11, llama.cpp ≥ b12600, measured here):** Thinking Machines' looped
+26B MoE (3.4B active, 48 layer visits) as a GGUF. Measured **under ordinary desktop load**
+(100-tab browser + playing video): `--n-cpu-moe 6` at 96K with **f16 KV** gives **30.3 t/s
+decode (min 29.7 over 3 reps) and ~550 t/s prefill**, worst free VRAM 46 MB with no spill.
+The preset "(MoE)" ships it. The expert cache is the *wrong* tool for this model — with a
+13.76 GB expert pool, holding 18 of 24 expert layers on the GPU beats caching (cache config:
+17.1 t/s at pp 12.7). It earns its place on quality, not speed: it leads Qwen3.8-27B on most
+coding/agentic benchmarks (SWEBench Pro v2 Hard 77.9 vs 73.8, DeepSWE 48.2 vs 42.2).
+
 ## Features
 
 - **PyQt6 GUI launcher** — model selection, presets, llama.cpp version management

@@ -533,3 +533,181 @@ server is the only surface we need);
 (c) a `cuda_windows` job appearing in `release.yml`/`release-matrix.json` — that is the
 signal that would actually matter for our CUDA fleet.
 Our local clone: `vllm_research/` @ af9171a (2026-08-30), gitignored.
+
+## 11. Inkling 2 Mini (Thinking Machines) + NInfer-all (2026-11-22)
+
+### The model
+`thinkingmachines/Inkling-2-Mini` — released 2026-11-20/22. A **looped MoE**, not a plain
+transformer: 26.4B params, **3.4B active per token (5.4B across its three passes)**, 24
+stored layers of width 2304 executed as **48 visits** (prelude 0-5, core 6-17 repeated
+three times on the same weights, coda 18-23). Every visit carries its own K/V and
+convolution history; no RoPE (a learned distance table + attention sinks instead); 8 of
+128 experts per token, expert width 1152, SiTU, no shared expert. Vision tower included.
+Marketed context: 1M tokens.
+
+GGUF quantizations already exist (unsloth 238k downloads / 706 likes, lmstudio-community,
+nace-ai, JoaoZaokk Heretic):
+`UD-IQ1_S 7.8 GB`, `UD-IQ1_M 8.0`, `UD-IQ2_XXS 8.5`, `UD-Q2_K_XL 9.1`, `UD-IQ3_XXS 11.7`,
+`UD-Q3_K_XL 13.6`, `UD-IQ4_XS 15.7`, `UD-Q4_K_M 16.6`, `UD-Q4_K_XL 17.6`, `UD-Q8_K_XL 22.9`,
+plus `mmproj-BF16/F16/F32` and a `dspark-*Q8_0` drafter. lmstudio-community ships
+`Q4_K_M 17.5 / Q6_K 23.5 / Q8_0 27.8`.
+
+### llama.cpp support (the cheap path)
+- `#32217` "feat: add Inkling 2 support (text + vision)" landed **2026-11-14**;
+  `#32429` attention-mask fixes **2026-11-19**; `#32694` "model: Inkling 2 Mini"
+  **2026-11-20**; `#32669` `.scale` tensors + correctness **2026-11-21**.
+- Present on master and **in tonight's nightly `b12628`**: `src/models/inkling2.cpp`,
+  `src/models/inkling2-loop.cpp` (the loop), `tools/mtmd/models/inkling2v.cpp` (vision),
+  `conversion/inkling2.py`, `common/parsers/inkling.cpp`, both chat templates.
+- Windows CUDA 13.5 assets for b12628: `llama-b12628-bin-win-cuda-13.5-x64.zip` 215 MB +
+  `cudart-...-cuda-13.5-x64.zip` 407 MB — our launcher downloads this with **zero code
+  changes** (same classifier, same paired download).
+- Our GGUF metadata reader already handles it: the MoE regex accepts a decimal active
+  share (`26B-A3.4B`) and `general.expert_count` is the fallback
+  (`scripts/engine_diag.py:865-871`), so the Library will mark these files
+  `[MoE offload]` rather than red.
+- **16 GB reality check (estimate, must be measured):** the IQ4_XS file alone is 15.7 GB —
+  it does not fit next to attention/KV, so expert offload is mandatory. Worse, if
+  llama.cpp also keeps K/V per visit (as NInfer does: 8 KV heads x 128 width x 48 visits
+  = 98 304 values/token), q4_0 KV costs ~54 KB/token → ~1.7 GB at 32K and ~5.2 GB at 96K.
+  Our usual 96K preset is therefore unlikely to fit; expect 16K-32K with q4_0 KV, or a
+  smaller quant (Q3_K_XL 13.6 / Q2_K_XL 9.1) plus `-cmoe --moe-cache-mib`.
+
+### NInfer-all (iamwavecut/ninfer-all) — engine candidate
+**What it is:** a C++/CUDA engine, **not** a llama.cpp fork — own executors and runtime,
+`.ninfer` artifacts for some families but it reads llama.cpp GGUFs for others. 278 stars,
+Apache-2.0, created 2026-08-20, pushed daily. It covers the Qwen3.5 family (Qwen3.6/3.8-27B,
+Qwen3.6-35B-A3B, Ternary Bonsai 2), Qwen3.8-Flash-Next, Edge0 latent-MoE, **Gemma 4 26B-A4B
+and 31B**, Flint, DeepSeek-V4.1-Flash and **Inkling 2 Mini** (since 2026-11-21, with its own
+`docs/inkling2.md`, `configs/inkling2-mini*.ini`, and an MXFP8 KV default plus
+`int8`/`rk8v4`/`rk4v4` KV formats added 2026-11-22).
+
+**Three-criteria check (our engine-candidate rule):**
+- (a) Windows availability — **PASS**: native Windows x64 releases (CUDA 12.9 / 13.4,
+  sm75-80-86-89-120a), `docs/build-windows.md`, `native-windows.yml` CI, SHA256SUMS per
+  build.
+- (b) New capability — **STRONG PASS**: serves **OpenAI + Anthropic + llama.cpp APIs** from
+  one process (this closes our Anthropic `/v1/messages` gap without writing a shim); host or
+  **disk** expert placement; a **CPU share** of host experts; expert parallelism; disk KV
+  tier, prefix-cache files, session slots; MXFP8/int8/rk8v4/rk4v4 KV; typed-decision
+  endpoints (`/v1/decisions`, `/v1/systemone`); DSpark/DFlash2/MTP drafting.
+- (c) Launcher manageability — **PARTIAL**: releases are **multi-part 7z** (Windows CUDA
+  13.4 = 1900 + 618 MB, CUDA 12.9 = 1900 + 555 MB), so our single-zip downloader and
+  packager need multi-part support plus a 7z extractor; the CLI is a different parameter
+  model (`ninfer serve <model> --max-context --kv-capacity --kv-dtype --spec dspark`), with
+  no `-c/-ngl/--n-cpu-moe` equivalents to reuse our preset strings.
+
+**Verdict:** the strongest engine candidate we have found (vllm.cpp has no Windows build at
+all; Strata is single-model and unstable). Integration is a **medium (M)** project, not an
+evening: multipart-7z download + extraction, a parameter-mapping layer for presets, and a
+`.ninfer`-vs-GGUF distinction in the model picker.
+
+### Recommended order
+1. **Cheap, now:** install nightly **b12628** (no code change) and measure Inkling 2 Mini
+   from GGUF — Q3_K_XL (13.6 GB) or Q2_K_XL (9.1 GB) with `-cmoe --moe-cache-mib`, small
+   context first; verify the per-visit KV assumption before promising 96K.
+2. **Only if (1) shows the model is worth it OR the Anthropic API matters:** prototype
+   NInfer as the 4th engine, starting from its Windows 7z parts and its own
+   `configs/inkling2-mini-host.ini` recipe.
+
+### What the two saved r/LocalLLaMA threads add (Docs/, 2026-11-22)
+
+Sources: `Docs/reddit_com__inkling_2_mini_is_now_supported_in_ninferall.md` (the NInfer
+author's own post + comments) and
+`Docs/reddit_com__inkling2mini_do_not_quantize_your_kv_cache_in_llam.md`.
+
+**1. NInfer vs llama.cpp on the same GGUF (prefill 10K prompt, tok/s):**
+
+| Card | Prefill NInfer vs llama.cpp | Decode | +DSpark |
+|---|---|---|---:|
+| RTX 5090 | 6 664 vs 2 318 | 182 vs 97 | 213 |
+| RTX 4090 | 4 537 vs 2 307 | 140 vs 75 | 159 |
+| RTX 3090 | 2 046 vs 1 236 | 112 vs 60 | 126 |
+| **RTX 5080 16 GB** | **3 238 vs 1 377** | **117 vs 41** | **126** |
+| RTX 3060 12 GB | 759 vs 387 | 49 vs 25 | 49 |
+| RTX 5060 8 GB | 1 074 vs 293 | 33 vs 15 | 32 |
+
+Caveat the author states: on <=16 GB the model does not fit, so experts sit in system RAM
+and the GPU caches the hot ones — "**llama.cpp gets its own `--fit`**". We measured in our own
+campaign that `--fit` + MoE cache on 16 GB oversubscribes and spills (3.65 t/s), so the
+"41 t/s" llama.cpp figure is plausibly **pessimistic**; our explicit
+`-cmoe --moe-cache-mib` recipe should beat it. Treat the gap as "NInfer is faster", not as
+"llama.cpp can only do 41".
+
+**2. KV cost is 32 KB/token** (NInfer author, for Inkling 2 Mini) — not the ~54 KB/token I
+estimated from 48 visits x 8 KV heads x 128 width. At 16 GB that means: 32K ctx ~1.0 GB,
+96K ~3.0 GB, 128K ~4.0 GB, 302K ~9.7 GB (and in tensor-parallel mode the whole KV stays on
+the first GPU). This is the number to budget with.
+
+**3. NInfer on Windows is BLOCKED for our exact configuration.** A user on Windows
+(5070 Ti + 5060 Ti, 64 GB) reports `--expert-residency host` for Inkling "loads fine" but
+after prefill "**decode 0.2 tok/s (1 tok) ... the CPU expert threads never even woke up**".
+The author confirms he has no Windows hardware and that expert-residency host should be
+faster. So the 117 t/s path that matters for a 16 GB card is currently **Linux-only**; on
+Windows the alternatives are experts on GPU (does not fit IQ4_XS) or on disk (~9 t/s).
+
+**4. Unsloth's UD GGUFs do not load on mainline llama.cpp yet** — the NInfer author used
+"Unsloth's llama.cpp build because mainline doesn't load this GGUF, yet", and a commenter
+adds that Unsloth's fork implements the model differently and "the UD GGUFs don't work
+directly on main". Mainline-shaped GGUFs exist but are large: lmstudio-community
+Q4_K_M 17.5 / Q6_K 23.5 / Q8_0 27.8 GB; nace-ai IQ4_XS 15.7 / NVFP4 19.1. Sub-16 GB
+choices are Unsloth-derived: Q3_K_XL 13.6, Q2_K_XL 9.1 (also in a Heretic/uncensored
+variant: `JoaoZaokk/Inkling-2-Mini-Heretic-GGUF` 9.1 / 13.6 / 15.7 / 16.6 / 17.6 GB).
+
+**5. KV quantization on this model behaves oddly (unsloth build, Win11, 5070 Ti,**
+UD-Q4_K_XL + dspark, 131072 ctx, experts on CPU, dedicated VRAM):
+
+| KV | Dedicated VRAM |
+|---|---:|
+| f16 | **8.78 GB** |
+| q8_0 | 12.31 GB |
+| q4_0 | 11.20 GB |
+
+The OP also saw up to **+50% t/g with f16**. A commenter's arithmetic (q8_0 = 34 bytes per
+32 values = ~53% of f16) suggests the extra VRAM is *not* the KV cache but the graph/expert
+buffers — "if the cache went down and total vram still went up, it isn't the cache". Either
+way the practical recipe users converge on for Inkling is **f16 KV**, which contradicts our
+blanket q4_0 rule for THIS model. Not transferable to Qwen/Gemma without its own test.
+
+**6. Maturity signal:** "current inference engine implementations for that model are very
+immature right now, and currently it's much slower than it should theoretically be"; "it runs
+really bad on llama.cpp"; UD builds called "buggy tonight". One 5060 Ti 16 GB user compared
+it against another model (Ignis) on 81 synthetic tasks: Ignis 20.5% faster overall, accuracy
+matched, Inkling won a code-tracing subset.
+
+**Revised verdict (2026-11-22): FREEZE, do not build presets yet.** Three independent
+blockers for a 16 GB Windows box: (a) the fast NInfer path with host experts hangs on
+Windows; (b) mainline llama.cpp does not load the Unsloth UD files that are the only
+sub-16 GB options; (c) the model is 2-3 days old and both engines are being patched daily.
+Re-check triggers: mainline loading Unsloth/nace-ai IQ4_XS, the Windows host-expert fix in
+NInfer, and any llama.cpp PR that fixes Inkling KV/compute-buffer accounting.
+
+### Candidate files: three repos, three different ecosystems (2026-11-22)
+
+Probed each GGUF by HTTP Range (header only) + model cards:
+
+| Repo / file | Size | Real quant (header) | Engine | Usable for us? |
+|---|---:|---|---|---|
+| `KookiesXy/Inkling-2-Mini-Uncensored-GGUF` / `-Q4_0-Q8_0.gguf` | 15.6 GB | arch **`inkling2_loop`**; experts **Q4_0 13.8 GB**; non-expert Q8_0 1.7 + F32 0.1 | **llama.cpp** - card says "b12600 or newer; both files loaded and generated tokens with b12600" | **YES - the candidate** |
+| same repo / `-Q8_0.gguf` | 27.8 GB | Q8_0 + F32 sensitive | llama.cpp | yes, for quality-first runs |
+| `IndrasMirror/Inkling-2-Mini-XQ-Uncensored` | 13.93 GB | experts mixed **~4.0 bpw**: NVFP4 7.9 + IQ3_XXS 1.0 + IQ3_S 0.9 + IQ4_NL 0.8 + **Q2_0 0.4** + IQ4_XS 0.4; dense Q8_0 | **Xolotl** (Indras-Mirror/Xolotl, 558 stars, MIT, C++, source-only, no releases) | **no** - below our IQ4_XS floor (contains Q2_0/IQ3) and Xolotl-only |
+| `WaveCut/Inkling-2-Mini-UD-IQ4_XS-NInfer-v3` | 16.5 GB | `.ninfer` artifact, not GGUF | **NInfer-all** | no - and NInfer's Windows host-expert path hangs for Inkling |
+
+Notes that matter:
+- **Two architectures exist**: `inkling2` (Unsloth's UD files, 48 blocks, `size_label`
+  "128x1.8B") and **`inkling2_loop`** (24 physical layers / 48 cache slots, used by
+  KookiesXy and Xolotl). llama.cpp ships BOTH paths (`src/models/inkling2.cpp` and
+  `inkling2-loop.cpp`), so b12628 covers both names — but each file must be tested.
+- Xolotl is worth keeping on the candidate list for its own sake: DeepSeek-V4.1-Flash 552B
+  on one 4090 + 110 GB RAM (~33 tok/s agent, 512K ctx), MoE experts tiered across
+  VRAM/RAM/NVMe, **OpenAI + Anthropic API**, and it is built **on top of Strata** - the
+  engine we skipped as single-model; Xolotl ports llama.cpp's forward graph onto it. No
+  releases and C++ source only, so Windows is unproven.
+- Xolotl's card claims for the XQ file on an RTX 4090: 113 tok/s decode (140 with
+  `--dspark`), and **512K context on one 24 GB card** with k8v4 KV.
+
+**Predicted on our 16 GB card with the Q4_0-Q8_0 file** (estimate, same arithmetic as
+above): non-expert 1.7 + KV 3.0 @96K + buffers ~0.7 = 5.4 GB used, ~10.2 GB left for the
+expert cache = **74% of the 13.76 GB expert pool resident** (vs ~48% for a Q6_K file and
+~39% for Q8_0). Expected decode ballpark 45-60 t/s for Q4_0, ~18-22 t/s for Q8_0 - a
+gradient, not a cliff, exactly as the MoE reasoning predicts.

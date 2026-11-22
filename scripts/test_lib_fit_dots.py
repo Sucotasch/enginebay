@@ -71,5 +71,17 @@ indexed = sum(1 for path, v in lib_stub.items()
               if v.get("meta") and str(path).startswith("G:/Ai"))
 check("contaminated cache (foreign dir) triggers scan", indexed == 0)
 
+# 5) A file the cache has not indexed yet must NOT be called red.
+#    Regression (2026-11-22): a freshly downloaded 14.5 GB MoE showed 🔴
+#    "(unindexed)" because the fit estimate cannot know about expert offload.
+check("unindexed MoE name is recognised before the header read",
+      launcher.library_moe_from_name("TheDrummer_Orion-26B-A4B-v1.1-Q6_K_S.gguf"),
+      "26B-A4B -> MoE")
+check("unindexed non-MoE name is not mistaken for MoE",
+      not launcher.library_moe_from_name(
+          "Inkling-2-Mini-Uncensored-Q4_0-Q8_0.gguf"),
+      "no NNB-AxB token in the name")
+check("neutral dot exists for the unknown state", launcher._FIT_DOT["none"] == "\u26AA")
+
 print("\n" + ("ALL OK" if not fails else f"FAILURES: {fails}"))
 sys.exit(1 if fails else 0)

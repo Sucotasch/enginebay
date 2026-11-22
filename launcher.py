@@ -570,6 +570,16 @@ def library_moe_from_cache(meta: dict | None) -> bool:
     return bool(meta and meta.get("moe"))
 
 
+# Name-only MoE hint for files the cache has not indexed yet. Mirrors the
+# metadata rule ("NNB-AxB" = total-active params) so a freshly downloaded MoE
+# shows ⚫ instead of a red "doesn't fit" dot during the window before Rescan.
+_LIB_MOE_NAME_RE = re.compile(r"\d+(?:\.\d+)?[BbMm]-A\d+(?:\.\d+)?[BbMm]", re.IGNORECASE)
+
+
+def library_moe_from_name(filename: str) -> bool:
+    return bool(_LIB_MOE_NAME_RE.search(filename or ""))
+
+
 def scan_library(root: Path) -> list[dict]:
     """Recursive *.gguf walk under root (case-insensitive). Never raises."""
     out: list[dict] = []
@@ -1018,12 +1028,21 @@ class ModelLibraryDialog(QDialog):
             tags = library_tags(base)
             tag_s = " ".join(f"[{t}]" for t in tags)
             meta = e.get("meta") or {}
-            is_moe = library_moe_from_cache(meta)
+            unindexed = bool(e.get("stale")) and not meta
+            is_moe = library_moe_from_cache(meta) or (
+                unindexed and library_moe_from_name(base))
             if is_moe:
                 # MoE fit is a different question (runs via expert offload),
                 # not "does the file fit" — mark with ⚫ instead of a lie.
                 dot = "\u26AB"
                 bits = [dot, tag_s, "[MoE offload]"] if tag_s else [dot, "[MoE offload]"]
+            elif unindexed:
+                # No header read yet: an estimate cannot honestly call it red.
+                # Neutral dot until Rescan indexes the file (a 14.5 GB MoE used
+                # to show 🔴 here, the exact false-negative the library exists
+                # to avoid).
+                dot = _FIT_DOT["none"]
+                bits = [dot, tag_s] if tag_s else [dot]
             else:
                 dot = _FIT_DOT[fit_class(need, ceiling_mb)]
                 bits = [dot, tag_s] if tag_s else [dot]

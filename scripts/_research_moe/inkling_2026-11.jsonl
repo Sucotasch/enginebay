@@ -1,0 +1,16 @@
+{"label": "smoke-32k", "ctx": 32768, "cache_mib": 10000, "load_s": 15, "free_mb": 101, "ok": true, "tg": 6.13, "runs": [6.16, 6.1], "pp": 14.4, "coherent": false}
+{"label": "cmoe-32k-cache10g", "ctx": 32768, "cache_mib": 10000, "load_s": 17, "free_mb": 227, "ok": true, "tg": 18.46, "runs": [19.69, 17.24], "pp": 44.9, "coherent": true}
+{"label": "c12g-b1024", "ctx": 32768, "cache_mib": 12000, "load_s": 17, "free_mb": 197, "ok": true, "tg": 22.32, "runs": [24.43, 20.22], "pp": 23.9, "coherent": true}
+{"label": "ctx96k-cache10g", "ctx": 98304, "cache_mib": 10000, "load_s": 23, "free_mb": 182, "ok": true, "tg": 16.79, "runs": [17.67, 15.9], "pp": 27.8, "coherent": true}
+{"label": "96k_ncmoe24_c10g", "ctx": 98304, "ncmoe": 24, "cache_mib": 10000, "batch": 2048, "dspark": false, "load_s": 25, "free_mb": 194, "ok": true, "tg": 17.06, "runs": [17.59, 16.53], "pp": 12.7}
+{"label": "96k_ncmoe20_c6g", "ctx": 98304, "ncmoe": 20, "cache_mib": 6000, "batch": 2048, "dspark": false, "load_s": 15, "free_mb": 204, "ok": true, "tg": 12.43, "runs": [12.9, 11.96], "pp": 44.8}
+{"label": "96k_ncmoe16_c3g", "ctx": 98304, "ncmoe": 16, "cache_mib": 3000, "batch": 2048, "dspark": false, "load_s": 15, "free_mb": 226, "ok": true, "tg": 5.79, "runs": [6.0, 5.58], "pp": 21.3}
+{"label": "96k_ncmoe12_c0", "ctx": 98304, "ncmoe": 12, "cache_mib": 0, "batch": 2048, "dspark": false, "load_s": 15, "free_mb": 244, "ok": true, "tg": 11.19, "runs": [11.66, 10.72], "pp": 457.8}
+{"label": "96k_fit_on", "ctx": 98304, "ncmoe": null, "cache_mib": null, "fit": true, "tg": 8.4, "runs": [8.47, 8.33], "pp": 18.0, "free_mb": 230, "ok": true}
+{"label": "96k_ncmoe10_c0_ub512", "ctx": 98304, "ncmoe": 10, "cache_mib": 0, "batch": 2048, "ubatch": 512, "load_s": 13, "free_mb": 209, "ok": true, "tg": 18.52, "runs": [18.89, 18.14], "pp": 524.4}
+{"label": "96k_ncmoe8_c0_ub512", "ctx": 98304, "ncmoe": 8, "cache_mib": 0, "batch": 2048, "ubatch": 512, "load_s": 13, "free_mb": 259, "ok": true, "tg": 23.55, "runs": [23.97, 23.12], "pp": 572.7}
+{"label": "96k_ncmoe12_c0_ub256", "ctx": 98304, "ncmoe": 12, "cache_mib": 0, "batch": 1024, "ubatch": 256, "load_s": 13, "free_mb": 219, "ok": true, "tg": 13.93, "runs": [14.22, 13.64], "pp": 336.4}
+{"label": "96k_ncmoe12_c2g_ub256", "ctx": 98304, "ncmoe": 12, "cache_mib": 2000, "batch": 1024, "ubatch": 256, "load_s": 13, "free_mb": 193, "ok": true, "tg": 13.96, "runs": [14.38, 13.55], "pp": 63.5}
+{"label": "96k_ncmoe6_c0", "ctx": 98304, "ncmoe": 6, "cache_mib": 0, "batch": 2048, "ubatch": 512, "load_s": 13, "free_mb": 232, "ok": true, "tg": 32.29, "runs": [33.15, 31.43], "pp": 621.5}
+{"label": "96k_ncmoe4_c0", "ctx": 98304, "ncmoe": 4, "cache_mib": 0, "batch": 2048, "ubatch": 512, "load_s": 13, "free_mb": 132, "ok": true, "tg": 7.03, "runs": [7.61, 6.44], "pp": 5.7}
+{"label": "96k_ncmoe8_c0_ub1024", "ctx": 98304, "ncmoe": 8, "cache_mib": 0, "batch": 2048, "ubatch": 1024, "load_s": 13, "free_mb": 179, "ok": true, "tg": 23.33, "runs": [23.93, 22.73], "pp": 452.8}

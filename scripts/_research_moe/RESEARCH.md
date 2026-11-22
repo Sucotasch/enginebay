@@ -268,3 +268,120 @@ blade edge our own VRAM-edge law warns about):
 (v0.5.0 trades 19% prefill for nothing measurable); the upstream dense preset can move to
 b12366 (small gain, same class). `Qwen3.6-27B` cannot be tested at all - **the model file
 is not on disk** (preset exists, model absent).
+
+## INKLING 2 MINI on our box (2026-11-22)
+
+Model: `KookiesXy/Inkling-2-Mini-Uncensored-Q4_0-Q8_0.gguf` (14.52 GiB on disk;
+arch **`inkling2_loop`**, 704 tensors, 24 physical layers, 128 experts / 8 active,
+ctx 1 048 576, experts Q4_0 13.76 GB, non-expert Q8_0 1.7 GB). Engine: **b12628**
+(first nightly family with `inkling2` AND `inkling2-loop`), CUDA 13.5, driver 610.62.
+KV per the r/LocalLLaMA thread started at f16 (32 KB/token).
+
+### Measured at 96K (port 8099 protocol)
+script: `bench_inkling_suite.py` - log: `inkling_2026-11.jsonl`
+
+| Config | decode t/s | prefill t/s | free VRAM |
+|---|---:|---:|---:|
+| `--n-cpu-moe 24` (= `-cmoe`, all experts in RAM) + `--moe-cache-mib 10000` | **17.06** | 12.7 | 194 MB |
+| `--n-cpu-moe 20` + cache 6000 | 12.43 | 44.8 | 204 MB |
+| `--n-cpu-moe 16` + cache 3000 | 5.79 | 21.3 | 226 MB |
+| `--n-cpu-moe 12`, no cache | 11.19 | **457.8** | 244 MB |
+| `--fit on` (llama.cpp auto placement) | 8.40 | 18.0 | 230 MB |
+| DSpark drafter (`draft-dspark`, n-max 3) | FAILED | - | - |
+
+Earlier 32K runs for reference: `-cmoe` + cache 10 GB = 18.46 t/s / pp 44.9;
+cache 12 GB + `-b 1024` = 22.32 t/s / pp 23.9.
+
+### What this says
+- **The MoE trick works: the model runs at 96K on a 16 GB card.** Nothing about the
+  26B size blocks us - experts live in RAM, the cache holds the hot ones.
+- **Our manual recipe beats `--fit` by 2x on decode** (17.06 vs 8.40), consistent with
+  the earlier `--fit` + cache finding. So the "41 t/s llama.cpp on 16 GB" figure in the
+  NInfer thread is not reproducible here - their CPU is far newer than our 2014
+  6-core, and prefill here is CPU-bound (see below).
+- **Prefill is the real bottleneck, and it is CPU-bound**: all-experts-in-RAM gives
+  pp 12.7-44.9; moving 12 of 24 expert layers back to the GPU restores pp 457.8 (36x)
+  but costs decode (11.19). So the trade is decode-vs-prefill, not fit-vs-no-fit.
+- **Everything runs at the VRAM edge** (free 194-244 MB in every config), which makes
+  the ladder noisy and non-monotonic (ncmoe16 landed at 5.79 t/s, almost certainly a
+  partial WDDM spill). Any preset would need ~400+ MB more headroom to be stable.
+- **DSpark is blocked for this GGUF**: `markov_w1.weight has wrong shape; expected
+  256, 200058, got 256, 201024, 1, 1` - the Unsloth drafter assumes the model's
+  truncated 200 058-row head, while the KookiesXy conversion kept the full 201 024.
+  A mainline-shaped drafter would be needed.
+
+### Verdict
+Do NOT ship Inkling presets yet: at best 17 t/s decode with pp 13 (chat) or 11 t/s
+with pp 458 (prompt-heavy), unstable at the VRAM edge, no working drafter, and the
+model is 2 days old. The engine that does reach ~117 t/s on 16 GB (NInfer) hangs on
+Windows in exactly the host-expert mode this card needs. Re-check when a
+mainline-compatible DSpark drafter and a smaller quant variant exist, or when NInfer's
+Windows host-expert path is fixed.
+
+### Final placement sweep - the cache was the wrong tool for THIS model (2026-11-22)
+
+More expert layers on the GPU improve BOTH metrics, so the right lever is
+`--n-cpu-moe N` (our VRAM-edge law), not `--moe-cache-mib`. 96K, f16 KV, b 2048, ub 512,
+b12628:
+
+| `--n-cpu-moe` | expert layers on GPU | decode t/s | prefill t/s | free VRAM |
+|---:|---:|---:|---:|---:|
+| 24 (= `-cmoe`) + cache 10 GB | 0 | 17.06 | 12.7 | 194 MB |
+| 12 | 12 | 11.19 | 457.8 | 244 MB |
+| 10 | 14 | 18.52 | 524.4 | 209 MB |
+| 8 | 16 | 23.55 | 572.7 | 259 MB |
+| **6** | **18** | **32.29** | **621.5** | **232 MB** |
+| 4 | 20 | 7.03 | 5.7 | 132 MB |
+
+- **`--n-cpu-moe 6` is the optimum: 32.29 t/s decode and 621.5 t/s prefill at 96K.**
+  That beats our Qwen3.6-35B-A3B (Bee MoE) preset on BOTH axes (29.6 / 420).
+- **The cliff is one layer wide**, exactly as in the 2026-09 Qwen campaign:
+  ncmoe 6 fits (232 MB free), ncmoe 4 spills (132 MB free, decode 7.03, prefill 5.7 -
+  WDDM, not the model).
+- **The MoE cache is not worth it here**: with a 13.76 GB expert pool, 16 GB of VRAM
+  prefers holding experts outright (18 of 24 layers) over a 10 GB cache plus CPU
+  prefill. The cache config (17.06 t/s, pp 12.7) is strictly worse.
+- Smaller ubatch hurts (ncmoe12 ub256: 13.93/336 vs ub512 11.19/457; ncmoe8 ub1024:
+  23.33/452 vs ub512 23.55/573) - keep b 2048 / ub 512.
+- Blade-edge caveat from the Qwen campaign applies: 232 MB of headroom is thin, a
+  desktop browser spike can flip it into spill. A shipped preset should use ncmoe 6-8
+  and be re-measured with the usual background load.
+- DSpark still blocked (`markov_w1` 200 058 vs 201 024 rows); varloop
+  (`TML-d24-varloop-research`, 1-2 passes instead of 3) is the next lever for a slow
+  CPU, provided llama.cpp honours `inkling2.num_loops`.
+
+### Why the model belongs in the fleet (quality, not speed)
+Official model-card numbers vs our current dense flagship (Qwen3.8-27B):
+SWEBench Pro v2 Hard 77.9 vs 73.8, SWEBench Multilingual 73.7 vs 70.0,
+DeepSWE v1.1 48.2 vs 42.2, FrontierCode v2.0 15.1 vs 14.9, Terminal Bench v4.0 tied
+at 5.6; Qwen wins only Terminal Bench v2.1 (73.0 vs 71.6). Gemma 4 31B is far behind
+on coding (SWEBench Pro 14.2). Hugging Face reports it leads 32 of 48 benchmarks
+against Gemma 4 31B, Muse Glimmer, Qwen3.8-27B and Nemotron 3.5 Super VL, and calls it
+SOTA in its class on the AA v5 index. Caveats: an independent live agentic test had it
+loop for over an hour without finding a planted pricing bug, and HF itself asks for
+more validation. So the fleet argument is "smarter at agentic coding at 32 t/s", not
+"faster".
+
+### Stability under the REAL desktop load (2026-11-22)
+
+Every measurement in this campaign was taken with the user's normal desktop running
+(100-tab browser + a playing video) - they never idle the machine for benchmarks, so
+these are the numbers that have to hold in daily use. ABBA sequence, 3 reps each,
+free VRAM sampled every second DURING generation:
+
+| `--n-cpu-moe` | decode reps | decode mean / min | prefill mean / min | worst free VRAM |
+|---|---|---:|---:|---:|
+| **6** | 29.68, 29.82, 31.43 | **30.31 / 29.68** | 551 / **450** | 46 MB |
+| 8 | 24.05, 21.34, 23.61 | 23.00 / 21.34 | 572 / 568 | 48 MB |
+
+- **`--n-cpu-moe 6` is stable in real conditions**: three reps within 6% (29.7-31.4 t/s)
+  and prefill 450-616 t/s, while free VRAM dipped to 46 MB at one point without any
+  WDDM spill or decode collapse. That is the key difference from the Qwen blade-edge
+  configs, which flaked when the desktop spiked - this model simply has a smaller
+  expert pool to page in.
+- `ncmoe 8` trades ~7 t/s of decode for a flatter prefill (568-577). If a run must never
+  surprise, 8 is the conservative pick; 6 is the comfortable one.
+- Practical read: **30 t/s decode + ~550 prefill at 96K, under a browser and a video**,
+  versus our Qwen3.6-35B-A3B (Bee MoE) preset at 29.6 / 420 measured in the same
+  conditions. Inkling wins on both axes and is the stronger coding/agentic model, so it
+  earns a preset; the cost is a 2-day-old model, no DSpark, and ~50 MB of spare VRAM.
