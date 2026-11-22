@@ -557,6 +557,31 @@ ik_llama with IQ4_KT/KS at **35.9 t/s**, which is a different (trellis) quant on
 can read. Consequence: keep the beellama binary, but its presets are **legacy** - do not
 extend them, and point dense 96K work at ik_llama.
 
+### L0xRE's portable ideas, measured on our box (2026-11-22, 96K, validated protocol)
+
+Same model (`qwen3.8-27b-IQ4_XS-pure.gguf`), same harness protocol (2x250 tokens + 4.2K
+prefill, clean GPU before every start, teardown verified), baseline = upstream b12628 with
+our shipped preset (8 FFN layers on the CPU): **12.78 t/s / 890.1 pp / 1052 MB free**.
+
+| Change | decode | prefill | free | verdict |
+|---|---:|---:|---:|---|
+| baseline (shipped preset) | 12.78 | 890.1 | 1052 MB | reference |
+| `+ --spec-type draft-dflash` (DFlash2 drafter) | **4.11** | 417.2 | 181 MB | **rejected**: the 1.9B drafter with its own 262144-token context eats the headroom the CPU-offloaded FFN layers had created, so the target spills |
+| `+ -ot token_embd.*=CPU` | 13.31 | 922.0 | 1115 MB | marginal: +4.1% decode, +3.6% prefill, +63 MB - inside the noise band, harmless |
+| `+ -t 2 -tb 6` | **7.44** | 909.6 | 1113 MB | **rejected**: -42% decode. With 8 FFN layers on the CPU, generation needs the CPU threads; two are not enough |
+
+Notes:
+- **The DFlash2 drafter does not load in beellama v0.4.7** (`llama_model_load: error loading
+  model: invalid vector subscript`) even though the fork advertises `draft-dflash`; the file
+  itself is valid (`arch = dflash`, 5 blocks, 1.9B, 81 tensors, ctx 262144). b12628 loads it
+  (`adding speculative implementation 'draft-dflash2'`, n_max=7, block_size=8) - and then it
+  is too expensive for this card. So the idea is dead for us on two counts.
+- Their `-c 81920` and `kvarn4` + tail-128 settings belong to the beellama KVarN path; that
+  path already runs at 25.37 t/s / 1025.7 pp at 96K here, so the remaining difference is
+  small and was not measured.
+- Consequence: **none of L0xRE's portable flag changes are adopted.** Their speed comes from
+  the custom kernels (ESCHA/INT8 prefill) that we would have to build as a pinned fork.
+
 ### REPRODUCTION RUN, 2026-11-22 late evening - the reference numbers hold
 
 The whole dense table above was re-run with the SAME harness (`bench_dense_engines.py`),
@@ -611,3 +636,29 @@ reps of 256 tokens, then one 10.9K-token prefill:
 **Dense verdict update:** `Bee KVarN` presets stay legacy - at 96K they lose to upstream
 with 8 CPU FFN layers, and ik_llama + IQ4_KT (35.9 t/s, whole model in VRAM) remains the
 dense reference.
+
+### Next session checklist (written 2026-11-22, for a few days later)
+
+Stable engines are being retuned for the new `UD-Q6_K_XL` file; these are the open questions
+worth re-running, each with the exact command. Nothing here has to be re-derived.
+
+1. **Inkling on llama.cpp at 64K** - prefill collapses with depth (382 t/s at 13.6K, 34.6 at
+   49K = 23.5 minutes, output still correct 3/3). Upstream issues to watch:
+   #32707 "prefill is abominably slow and crashes", #32752 "build mask in chunks",
+   #32755 "garbage output when loop-layer experts run on CPU with long prompts".
+   Re-test: `python scripts/test_longctx_needle.py --server
+   llama.cppersions\<newest>\llama-server.exe --model <Inkling gguf> --params "-c 65536
+   -np 1 -ngl 99 -fa on -t 5 -tb 6 -b 2048 -ub 512 --n-cpu-moe 6 --load-mode none --jinja"
+   --ctx 65536 --frac 0.9 --max-tokens 600`. If prefill reaches ~1000 t/s, NInfer has no case.
+2. **beellama v0.4.7 vs v0.5.0** - v0.4.7 wins on dense (25.37 vs 22.59 t/s at 96K), preview
+   is broken (12.58). Re-test only when a v0.6.x appears:
+   `python scripts/_research_moe/bench_dense_engines.py --only kvarn-pure`.
+3. **Qwen3.6-35B-A3B on the MTP file** - `(Bee MoE)` is `--n-cpu-moe 27` at 64K (26.3 t/s) and
+   `(MoE cache)` is `-cmoe` + 11 GB cache (35.1 t/s). The old `--n-cpu-moe 21` spills on this
+   bigger file. If a new engine build changes expert placement, re-run
+   `python scripts/_research_moe/bench_llamacpp_ab.py --model <UD-Q6_K_XL> --ctx 65536`.
+4. **L0xRE portable ideas** - all measured and rejected/marginal: dflash 4.11 t/s (drafter
+   eats the headroom, and does not even load in beellama v0.4.7), `-t 2` 7.44 t/s,
+   `-ot token_embd.*=CPU` 13.31 vs 12.78 baseline. Do not re-test without a new reason.
+5. **Harness rule** - never start a server within seconds of killing the previous one; wait
+   for free VRAM to return to its baseline, or the numbers are garbage (see AGENTS.md).

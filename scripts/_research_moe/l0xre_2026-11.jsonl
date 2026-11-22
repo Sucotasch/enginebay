@@ -1,0 +1,3 @@
+{"label": "up_dflash", "engine": "b12628-cuda-13.5", "ctx": 98304, "ok": true, "load_s": 13, "free_mb": 181, "tg": 4.11, "runs": [3.49, 4.74], "pp": 417.2, "pp_tokens": 4218, "repeat_s": 1.29, "repeat_gain": 7.9}
+{"label": "up_embd", "engine": "b12628-cuda-13.5", "ctx": 98304, "ok": true, "load_s": 9, "free_mb": 1115, "tg": 13.31, "runs": [13.21, 13.41], "pp": 922.0, "pp_tokens": 4218, "repeat_s": 0.56, "repeat_gain": 8.1}
+{"label": "up_t2", "engine": "b12628-cuda-13.5", "ctx": 98304, "ok": true, "load_s": 9, "free_mb": 1113, "tg": 7.44, "runs": [7.36, 7.51], "pp": 909.6, "pp_tokens": 4218, "repeat_s": 0.69, "repeat_gain": 6.7}

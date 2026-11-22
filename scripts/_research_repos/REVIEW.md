@@ -785,9 +785,11 @@ Windows and Linux. What it actually is:
   engines lack - yes, custom GDN/matvec kernels and INT8 prefill, which is where their speed
   comes from; (c) manageable by the launcher - only as a separate pinned fork with its own
   env-var contract and a CUDA 13.0 pin, not as a version drop-in.
-- **Verdict: not adopted; keep as a reference configuration.** The portable flags were NOT
-  measured here - the first attempt (2026-11-22) was invalidated by the dirty-start harness
-  bug (see AGENTS.md "Gotchas") and its numbers were withdrawn. Do not quote any
-  L0xRE-versus-us comparison until a run on the validated `bench_dense_engines.py` protocol
-  exists. The one thing worth taking immediately is their sm_89 profile as a checklist:
-  `-t 2`, 80K, kvarn4 + tail 128, dflash speculation, token embeddings on CPU.
+- **Verdict: not adopted; the portable flags were measured and rejected or marginal**
+  (2026-11-22, 96K, validated protocol, baseline upstream b12628 = 12.78 t/s / 890.1 pp):
+  `draft-dflash` with their DFlash2 drafter -> 4.11 t/s (the drafter's own 262144-token
+  context eats the headroom and the target spills; the drafter also refuses to load in
+  beellama v0.4.7 at all), `-t 2 -tb 6` -> 7.44 t/s (-42%, generation needs threads because
+  8 FFN layers live on the CPU), `-ot token_embd.*=CPU` -> 13.31 t/s (+4%, inside noise).
+  None of it is worth adopting. Their real gain is the custom kernels (ESCHA/INT8 prefill),
+  which means building a pinned beellama 0.4.7-dev fork on CUDA 13.0 - not a drop-in.

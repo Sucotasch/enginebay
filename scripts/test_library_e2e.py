@@ -28,7 +28,10 @@ import launcher  # noqa: E402  (needs scripts/ on sys.path for engine_diag)
 # prefix is a valid GGUF for the parser (magic + a few KVs) and copies fast.
 ZOO = [
     Path(r"G:\Ai\Models\mmproj\mmproj-google_gemma-3-12b-it-bf16.gguf"),
-    Path(r"G:\Ai\lmstudio-community\Qwen3.6-35B-A3B-GGUF\mmproj-Qwen3.6-35B-A3B-BF16.gguf"),
+    # the old Qwen3.6-35B-A3B-GGUF folder was deleted on 2026-11-22 (the UD-Q6_K_XL
+    # file replaced it), so the fixture list must not depend on one specific zoo entry
+    Path(r"G:\Ai\lmstudio-community\Qwen3.6-35B-A3B-UD-Q6_K_XL.gguf"
+         r"\Qwen3.6-35B-A3B-UD-Q6_K_XL.gguf"),
 ]
 PREFIX_BYTES = 8 * 1024
 
@@ -94,19 +97,23 @@ def main() -> int:
             tagged = [t for t in row_texts if "[projector]" in t]
             assert tagged, "no [projector] tag on mmproj rows"
 
-            # 4) fit dot present on every row
+            # 4) fit dot present on every row (MoE files carry the black [MoE offload] marker)
             for t in row_texts:
-                assert any(d in t for d in ("\U0001F7E2", "\U0001F7E1", "\U0001F534", "\u26AA")), t
+                assert any(d in t for d in ("\U0001F7E2", "\U0001F7E1", "\U0001F534", "\u26AA", "\u26AB")), t
 
-            # 5) search filter narrows
-            dlg.search_ed.setText("qwen")
+            # 5) search filter narrows (token taken from the fixtures, not hardcoded:
+            # the zoo changes as models come and go)
+            names = " ".join(c.name.lower() for c in copied)
+            token = "qwen" if "qwen" in names else "gemma" if "gemma" in names \
+                else copied[0].stem.split("-")[0].lower()
+            dlg.search_ed.setText(token)
             rows_qwen = dlg.list_w.count()
             dlg.search_ed.setText("")
             assert rows_qwen >= 1 and rows_qwen <= len(dlg._entries), "filter broken"
 
             # 5b) the filter must not desync row -> model (Audit.md F-01). The
             # old _pick() indexed the UNFILTERED list with the FILTERED row.
-            dlg.search_ed.setText("qwen")
+            dlg.search_ed.setText(token)
             n_filtered = dlg.list_w.count()
             dlg.list_w.setCurrentRow(min(3, n_filtered - 1))
             shown = dlg.list_w.currentItem().text()
