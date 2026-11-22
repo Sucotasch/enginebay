@@ -662,3 +662,17 @@ worth re-running, each with the exact command. Nothing here has to be re-derived
    `-ot token_embd.*=CPU` 13.31 vs 12.78 baseline. Do not re-test without a new reason.
 5. **Harness rule** - never start a server within seconds of killing the previous one; wait
    for free VRAM to return to its baseline, or the numbers are garbage (see AGENTS.md).
+
+### Reported upstream (2026-11-22)
+
+- llama.cpp #32707 comment: our Inkling prefill depth curve (470/443/382/34.6 t/s at
+  3.5K/7K/13.6K/49K on b12628, correct 3/3 output) plus the NInfer comparison at the same
+  depth (1072 t/s, 45.7 s for the identical 48,957-token prompt).
+  https://github.com/ggml-org/llama.cpp/issues/32707#issuecomment-7084608129
+- NInfer #357 comment: confirmation that the WDDM host-expert hang is fixed in build
+  2026-11-22.5 (11.6 s start, 32.28 t/s decode, 1032-1326 t/s prefill, mxfp8 KV, 3/3 at
+  49K on Windows 11 + 4070 Ti SUPER).
+  https://github.com/iamwavecut/ninfer-all/issues/357#issuecomment-7084608464
+- beellama #207 (new): v0.5.0 stable decodes 11% slower than v0.4.7 on dense qwen35 at 96K,
+  and preview-v0.5.0 is half speed - with the full table.
+  https://github.com/Anbeeld/beellama.cpp/issues/207
