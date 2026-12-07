@@ -123,15 +123,17 @@ expert layer wide.
   the CPU path → −40%/−28% pp). LRU is **cold after load** — first ~200 tokens run slow.
   **Never combine with `--fit`**: fit under-reserves → ~200 MB free → WDDM spill → 3.65 t/s.
   Place experts explicitly (`-cmoe`) and size the cache by hand.
-  **Dense KVarN stays on beellama v0.4.7** - reproduced 2026-11-22 on the validated
-  `bench_dense_engines.py` protocol (qwen3.8-27b-IQ4_XS-pure, 96K, 2x250 tokens + 4.2K
-  prefill): v0.4.7 **25.37 t/s / 1025.7 pp**, preview-v0.5.0 **12.58 / 726.9** (broken),
-  v0.5.0 stable **22.59 / 1004.3** (-11% decode). So the release fixes the preview's
-  collapse but only returns to parity-plus, it does not beat v0.4.7. An earlier note here
-  claimed "+12.8% prefill for stable" - that was measured with dirty GPU starts and is
-  withdrawn. Upstream at the same protocol: b11541 12.66 / 823.3, b12366 13.00 / 923.8,
-  b12628 12.78 / 890.1 - so beellama KVarN is ~2x upstream on decode for this dense model,
-  which is exactly why the preset exists.
+  **Dense KVarN: v0.5.0 stable is fine, v0.4.7 is the slowest of the four** - measured
+  2026-11-26 at **64K**, two runs per build, GPU verified back at baseline before every
+  start: v0.4.7 **32.25 t/s / 1125 pp**, preview-v0.5.0 **34.66 / 1310**, v0.5.0 stable
+  **33.94 / 1269**, upstream b12628 **34.95 / 1652**. Spread within a build: 0.04-0.73 t/s.
+  At **96K** the same model leaves only ~150 MB free, part of the weights goes to shared
+  memory, and the SAME binary swings 25.85-33.43 t/s (39.83 vs 29.02 ms/token, identical
+  graphs) - so every 96K comparison of this model is worthless, including the earlier
+  "beellama 2x upstream" and the "v0.5.0 is 11% slower" claims, both withdrawn.
+  **Rule: never compare builds with less than ~600 MB free after load.** For dense 27B on
+  this card that means 64K for comparisons; at 96K only the ik_llama IQ4_KT path is a valid
+  reference (35.9 t/s), because that file/KV combination actually fits.
   **Engine support (checked 2026-11-13):** beellama **v0.4.9+ / v0.5.0 also carry
   `--moe-cache-mib`** (it merged upstream master `d327bf1f0` on 2026-10-25), so the old
   "beellama rejects the flag" note is dead. `--moe-cache-cpu-share` is upstream-only
@@ -216,6 +218,14 @@ wrong conclusions in one week (Inkling "16.5 vs 23", prefill "12.7 vs 27.8", v0.
   requirement.
 
 ## Gotchas that cost real debugging time
+
+- **`-ngl 0` is not "CPU only" in llama.cpp, and LM Studio's "GPU offload 0" is a ratio, not
+  a layer count.** llama.cpp keeps `--op-offload` and `--kv-offload` on by default, so host
+  tensors' operations still run on the device: measured on Qwen4 with `-ngl 0`, prefill was
+  **178 t/s with defaults versus 20.6 t/s with `--no-op-offload --no-kv-offload`** (8.6x), and
+  630 MB of VRAM stayed in use. LM Studio's SDK exposes `gpu: { ratio: 0-1 }` plus a separate
+  `offload_kv_cache_to_gpu`, and "unspecified" means the app picks. Never label such a run
+  "CPU only" or compare it against a real CPU run.
 
 - **Never start the next server within seconds of killing the previous one.** `terminate()`
   removes the process, but WDDM releases the VRAM later; a start inside that window spills
@@ -322,8 +332,7 @@ llama-server -m "<model>.gguf" -c 98304 -np 1 -ngl 99 -b 1024 -ub 256 \
 Console entry points: `start-llama.bat` (ik_llama, needs `MODEL_GGUF`; binary defaults to
 `ik_llama.cpp/versions/15dddc6/`), `start-beellama.bat` (KVarN preset — **its default binary
 path `v0.4.3-cuda-13.3` is not installed**, set `LLAMA_SERVER` to
-`beellama.cpp/versions/preview-v0.4.7-cuda-13.3` — the measured best for dense KVarN;
-v0.5.0 stable is 11% slower on decode and its preview is broken, see the MoE section),
+`beellama.cpp/versions/v0.5.0-cuda-13.5`: at 64K it is +5.2% over v0.4.7, see the MoE section),
 `stop-llama.bat`, `Launcher.vbs` / `python launcher.py` (GUI),
 `launch-hermes-llama.bat` (server + Hermes client), `setup-deps.bat` (pip install),
 `python scripts/smoke_test.py` (needs a running server), `python scripts/probe_hardware.py`.

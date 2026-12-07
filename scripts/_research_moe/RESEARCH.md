@@ -676,3 +676,96 @@ worth re-running, each with the exact command. Nothing here has to be re-derived
 - beellama #207 (new): v0.5.0 stable decodes 11% slower than v0.4.7 on dense qwen35 at 96K,
   and preview-v0.5.0 is half speed - with the full table.
   https://github.com/Anbeeld/beellama.cpp/issues/207
+
+### ROOT CAUSE of the variance, and the corrected ordering (2026-11-26)
+
+The same binary giving 6 and 33 t/s was **not** the machine and **not** a dirty start: it is
+the VRAM edge at 96K. Three identical runs of `v0.5.0 stable` at `-c 98304`, one process
+each, GPU verified at baseline before every start:
+
+| run | free after load | decode |
+|---:|---:|---:|
+| 1 | 162 MB | 25.85 t/s |
+| 2 | 162 MB | 26.20 t/s |
+| 3 | 146 MB | 33.43 t/s |
+
+Server logs show identical graph behaviour (`graphs reused = 247`, one realloc) but
+**39.83 vs 29.02 ms per token** - i.e. the work per token differs, which points at part of
+the weights living in shared memory instead of dedicated VRAM. At `-c 65536` (~700-800 MB
+free) the same three runs gave 33.19 / 33.18 / 32.36 (1.02x) and the logs are identical.
+
+**Corrected comparison, 64K, two runs per build, same model, same session:**
+
+| build | runs, t/s | median | vs v0.4.7 | prefill |
+|---|---|---:|---:|---:|
+| beellama v0.4.7 KVarN | 32.22 / 32.28 | 32.25 | - | 1125 |
+| beellama preview-v0.5.0 KVarN | 35.03 / 34.30 | 34.66 | **+7.5%** | 1310 |
+| beellama v0.5.0 stable KVarN | 33.78 / 34.09 | 33.94 | **+5.2%** | 1269 |
+| upstream b12628 (q4_0) | 34.97 / 34.93 | 34.95 | **+8.4%** | **1652** |
+
+Consequences, which reverse three earlier conclusions:
+- **v0.4.7 is the slowest of the four**, so "stay on v0.4.7" and the beellama issue #207
+  ("v0.5.0 is 11% slower") are withdrawn - both were artefacts of the 96K edge.
+- **beellama's dense advantage over upstream does not survive at 64K**: upstream decodes
+  faster (34.95 vs 33.94) and prefills much faster (1652 vs 1269). The claimed ~2x was
+  measured against an upstream config that had 8 FFN layers on the CPU to fit 96K.
+- **At 96K nothing on this model is comparable** - the card has no headroom. The only valid
+  96K dense reference remains ik_llama with IQ4_KT (35.9 t/s), whose file+KV does fit.
+
+### Where the stable context ceiling actually is (measured 2026-11-26)
+
+64K was picked earlier because it is our floor, not because it was measured. Ladder on the
+dense 27B (`qwen3.8-27b-IQ4_XS-pure.gguf`) with beellama v0.5.0 stable + KVarN, one process
+per point, GPU verified back at baseline before every start, two 250-token generations per
+point (their difference is the within-run stability probe):
+
+| ctx | free after load | decode t/s | slow draws |
+|---:|---:|---|---:|
+| 65536 | 837 MB | 33.55 | 0/1 |
+| 73728 | 648-669 MB | 33.81 / 33.50 / 34.16 | **0/3** |
+| 81920 | 417-527 MB | 34.56 / 34.56 / 34.27 | **0/3** |
+| 90112 | 364-376 MB | 34.08 / 33.81 / 34.73 | **0/3** |
+| 90112 | 222-376 MB | 33.39 / 33.89 (5 draws total: 33.39-34.73) | **0/5** |
+| 94208 | 121-217 MB | 30.57 / 33.33 / 33.46 / 33.03 / 33.12 / 33.27 / 33.16 / 32.77 | **1/8 (-8%)** |
+| 98304 | **39-193 MB** | 34.25 / 34.50 / 33.92 / 32.88 / 33.76 // 25.85 / 26.20 / 26.48 / 27.36 | **4/10 (-22%)** |
+
+- **The ceiling is 88K (90112)**, and 92K (94208) is the transition: 8 draws gave 30.57-33.46, i.e. one -8% dip but no slow mode. 88K stayed clean in 5 draws (33.39-34.73, spread 0.16-1.15). At 96K the free-VRAM margin itself is a lottery
+  (39-193 MB across identical launches), and 4 of 10 runs fell into a "slow mode" at
+  ~26 t/s (-22%) while the other 6 ran at 33-34.5. Below 88K, 10 of 10 runs were fast, with
+  spreads of 0.2-1.6 t/s.
+- **Context costs nothing up to 88K**: 33.5-34.2 at 64K versus 33.8-34.7 at 88K. KVarN is
+  compact enough that the extra 24K tokens are free, so there is no reason to ship 64K for
+  this model.
+- At 96K the numbers are not "slightly worse", they are bimodal - which is exactly what
+  produced the withdrawn #207 report (two slow draws against a lucky baseline).
+- The presets now use `-c 90112` for the dense KVarN pair. If a task genuinely needs more
+  than 88K on this card, the honest answer is a smaller model or a different engine, not a
+  bigger `-c`.
+
+### Gemma-4-26B-A4B: heretic Q4_K_M vs google Q6_K_L (2026-12-07, 96K, beellama v0.5.0)
+
+Two quants of the same 30-block / 128-expert architecture differ by 5.75 GB of file size,
+which on a 16 GB card has to come out of VRAM as expert layers on the CPU. Same engine, same
+flags (`-fa on -ctk q4_0 -ctv q4_0 -b 2048 -ub 512 --kv-unified --load-mode none --jinja
+--warmup --reasoning off`), ctx 98304, 3,919-token prefill + two 250-token generations:
+
+| Variant | layers on CPU | free VRAM | prefill | decode |
+|---|---:|---:|---:|---:|
+| **heretic Q4_K_M (15.71 GB)** | **6** | **803 MB** | **1074.6** | **51.96** |
+| google Q6_K_L (21.46 GB) | 6 | 208 MB | 73.0 | 8.23 (spill) |
+| google Q6_K_L | 12 | 166 MB | 564.6 | 30.11 (at the edge) |
+| google Q6_K_L | 18 | 3941 MB | 378.8 | 21.45 |
+| google Q6_K_L | 24 | 7837 MB | 282.3 | 17.06 |
+
+At a safe headroom the heretic is **2.4x faster on decode and 2.8x on prefill**. Quality is
+equal on our gate: both scored **26/26** (math 10/10, code 6/6, mcq 10/10) with zero looping
+answers, and both were **non-deterministic at temperature 0**.
+
+**Decision: keep the heretic Q4_K_M, delete Q6_K_L** (done by the user 2026-12-07). The only
+argument to bring the Q6_K_L back would be a need for the unmodified Google model.
+
+**Separate finding: beellama v0.5.0 + expert offload is non-deterministic at temp 0** (same
+prompt twice, same server, different output) on BOTH variants. Since it hits two independent
+model files, it is the engine/server path (MoE reduction order with host experts, plus
+`--warmup`), not model damage. Any A/B that needs bit-exact repeats must not rely on temp 0
+alone - or must confirm determinism on the engine under test first.

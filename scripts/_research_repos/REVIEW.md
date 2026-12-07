@@ -793,3 +793,109 @@ Windows and Linux. What it actually is:
   8 FFN layers live on the CPU), `-ot token_embd.*=CPU` -> 13.31 t/s (+4%, inside noise).
   None of it is worth adopting. Their real gain is the custom kernels (ESCHA/INT8 prefill),
   which means building a pinned beellama 0.4.7-dev fork on CUDA 13.0 - not a drop-in.
+
+## 12. Six candidates re-checked, 2026-11-26
+
+Same admission test as always: (a) Windows availability for sm_89 + 16 GB, (b) a capability
+our three llama.cpp-family engines lack, (c) manageable by the launcher (versions dir, DLL
+diagnostics, presets). GGUF and 64K context stay hard requirements.
+
+| Repo | What it is | (a) Windows/sm_89 | (b) we lack | (c) launcher | Verdict |
+|---|---|---|---|---|---|
+| **AtomicBot-ai/atomic-engine** | llama.cpp fork (branch `engine-development`, merges upstream master) adding a **hard memory budget with SSD/RAM expert streaming** from the GGUF in place, plus `turbo3`/`turbo4` KV types | yes: `llama-turboquant-windows-x64-cuda-{12.4,13.3}.zip`, `89-real` compiled; **but** the only published CUDA qualification is an RTX 4070 Laptop 8 GiB on Ubuntu, ctx 256 | **yes** - fixed-MiB budget with eviction/leases for experts, and turbo KV. Their numbers are Apple-silicon IQ2_M (below our Q4 floor): 105.7 tok/s at 14 GiB budget | **yes** - ships real `llama-server`/`llama-cli`/`llama-bench`, all llama.cpp flags plus `--engine-budget-mib`, `--engine-ram-mib/--engine-vram-mib`, `-md`, `-fit off` | **watch, strongest new candidate.** Only thing that is a drop-in binary AND adds a capability we lack with zero model-format change. Risk: dev preview (`b10298-2.1.0` is from 2026-10-27; everything newer is unreleased staging), nothing shows 64K on sm_89 |
+| **Niko1221/Strata** | own C++ engine, three binaries (`strata-engine`, `strata-inkling`, `strata-hy4`), SSD expert tier, GGUF in place, desktop app | yes: `Strata-0.2.22-windows-x64-setup.exe`, CUDA 13 needs driver >= 580 (ours 610.62 ok), sm_89 budgets BF16 | nothing on this box (its SSD tier duplicates `--n-cpu-moe`, FP4 kernels are sm_120) | no: separate stack with own flags + `STRATA_*`, CLI/Control/updater | **watch.** Both of our 2026-11-22 blockers are **fixed in source**: `nextn_predict_layers` is now optional (defaulting to 0 when absent, landed 0.2.20-0.2.22) and `ink_gguf_loader` accepts both the 48-visit and the merged-mainline layout. Docs still describe the Unsloth MTP file as the supported input, and setup still pulls a ~5 GB drafter, so plain-GGUF use is tolerated but undocumented - **unverified end-to-end** |
+| **iamwavecut/ninfer-all** | C++/CUDA engine, own `.ninfer` artifact format (GGUF quant blocks preserved byte-for-byte, but only through its converter), tiered `host`/`disk` expert residency, 10 KV formats, DFlash2/DSpark drafters | yes: CUDA 13.4 build carries `sm_75..sm_89..sm_120a` images, libs bundled, Win11 x64 + recent driver (610.62 unverified) | yes: expert tiering that runs a 32.6 GB MoE on 16 GB, rk8v4/rk4v4 KV, DFlash2/DSpark | partial: own server (`--expert-residency`, `--kv-dtype`, `--spec`) but implements llama.cpp's `/completion`, `/slots`, `/props`, `/metrics` | **watch (strong).** Proven on our box: 64K Inkling, 32.28 t/s decode, 1072 t/s at 49K vs llama.cpp 34.6. Release `2026-11-25.3` is packaging-only; the real news is in commits: DSpark Markov head now scores only each row's 16384 candidates (#452), **DFlash2 drafter for Inkling** (#469/#470), `--loop-kv`, host/disk cache tiering (+15% on Qwen3.6-35B-A3B), Bonsai 2.5 PTQ1_0. **Our `markov_w1` 200058-row failure was a stale drafter layout** - the converter now wants the current Unsloth DSpark file (#450), re-convert from it. Still `.ninfer`-only: `ninfer-serve <file.gguf>` fails with "`.ninfer model path is required`" |
+| **SystemPanic/vllm-windows** | upstream vLLM built for Windows (branch `vllm-for-windows`): prebuilt CUDA wheels + Windows kernels (DeepGEMM, NCCL, Rust frontend) | only a wheel: x64 = cp312 + cu132, Spark = cp314/cu134; sm coverage is builder-set, **sm_89 unverified** | nothing we need - it has PagedAttention/continuous batching/FP8/EAGLE, but no host or disk expert tier | no: `vllm serve` in a Python env with HF model dirs | **reject.** 13.5 GB weights + 64K KV cannot fit `gpu_memory_utilization 0.8` on 16 GB, the 32.6 GB MoE is impossible without a host tier, and the branch is effectively dormant (1 commit since 11-12, last release 2026-10-22) |
+| **1CatAI/1Cat-vLLM** | vLLM fork treating Volta as first-class: `sm70_*` attention/MoE/decode kernels, Flash-V100 | **Linux only** (wheel `linux_x86_64`, no Windows build path) and every fast path is hand-written for SM70 | n/a | n/a | **reject.** Cannot run on sm_89 at all; benchmarks need 4x V100-SXM2-32GB on NVLink |
+| **guqiong96/Lvllm** | vLLM + `lk_moe`: NUMA-aware split of MoE experts between VRAM and system RAM | Linux only (`manylinux_2_34` wheel, bash scripts, Docker); SM89 is nominally adapted, reference host is 2x EPYC 7642 + 1 TiB RAM | n/a (MoE-only host offload; dense gets none) | no | **reject.** No GGUF (safetensors + experimental plugin), dense 27B cannot be helped at all, and the design assumes many cores/multi-socket NUMA - a 6C/12T single socket would be slower than our current paths |
+
+### What actually changed since our last look
+
+- **Strata 0.1.65 -> 0.2.22**: both blockers gone in source (optional MTP, two Inkling layouts).
+  That removes the format disqualification; it does not create a reason to adopt, because on
+  the same file it decoded 25.94 t/s against llama.cpp's 35.12.
+- **NInfer 2026-11-22.5 -> 2026-11-25.3**: DSpark for the *current* Unsloth file (our
+  mismatch was the stale one), DFlash2 for Inkling, host/disk tiering, and a 15% MoE gain
+  claimed on Qwen3.6-35B-A3B. Still a separate artifact per model.
+- **New and worth a look: atomic-engine** - the only candidate that is simultaneously a
+  `llama-server`-shaped binary, plain-GGUF-in-place, Windows-built, and adds the one thing
+  we genuinely lack: a hard memory budget with expert eviction instead of mmap + `-cmoe`.
+  Unreleased since 2026-10-27 and qualified only at 8 GiB / ctx 256, so it is a watch item,
+  not a candidate for the next release.
+
+## 13. magnitude and GooseInfer (2026-12-03)
+
+Both are tiered-streaming engines - the class our own measurement says matters most: a 13.5 GB
+model on a 16 GB card leaves 39-193 MB free at 96K, the driver decides how much stays
+resident, and 4 of 10 runs fall into a -22% mode. Anything that replaces "hope the driver
+fits it" with an explicit budget is attacking the right problem.
+
+### magnitude (magnitudedev/magnitude) - **watch, strongest candidate so far**
+
+Rust, Apache-2.0, 9.5k stars, pushed 2026-12-03, releases on npm (`@magnitudedev/cli@0.3.15`).
+Not a llama.cpp fork: its own engine with per-family implementations. What the repo and docs
+actually say:
+
+- **Families include ours**: `inference/engine/families/qwen35/`, `.../inkling2/` (and
+  `inkling2_loop` appears in the conversion code). GitHub code search finds `qwen35moe` 23
+  times, `qwen35` 70, `inkling2_loop` 6 - so Qwen3.8-27B (dense), Qwen3.6-35B-A3B (MoE) and
+  Inkling-2-Mini are in scope, and "any quant or fine-tune of a supported family" runs.
+- **Runs our files in place**: it finds GGUF already on the machine (LM Studio, Ollama,
+  llama.cpp, HF cache) and runs them without copying; unknown families are listed as
+  "Doesn't run in Magnitude yet".
+- **Tiers**: VRAM holds shared layers + hottest experts, RAM the next tier, NVMe the rest,
+  with predictive prefetch of upcoming experts per token. Cache is read-only (no SSD wear),
+  direct uncached reads instead of swap, KV shrinks when sessions idle.
+- **Kernels are compiled/tuned per model on the host GPU** at download time, and a drafter is
+  paired automatically (Inkling benchmarks use DFlash 2).
+- **Windows x64 native** (not WSL): installer, `%LOCALAPPDATA%\Programs\Magnitude`, CUDA on
+  Ampere and newer - our sm_89 qualifies; Vulkan for other GPUs; Docker/Linux/macOS too.
+- **API**: OpenAI-compatible `http://127.0.0.1:10100/inference/v1`, Anthropic-compatible
+  `/inference/anthropic`, no key on localhost, and one-click integrations including **Hermes**.
+- Their published benchmarks use **64k context** and list Inkling 2 Mini (RTX 3060 12 GB,
+  NVFP4 19 GB: 2843/164 tok/s on a 3090; the 3060 IQ2_XXS disk-tier case is 83/4).
+
+Caveats that decide a test, not an adoption:
+1. It is a **product with its own server** on a fixed port, not a `versions_dir` +
+   `llama-server.exe` binary - the launcher can point clients at it, not manage it.
+2. **Context is per-model profile**, not a flag: `models list` reports the context it picked,
+   so we cannot force our measured 88K ceiling. That collides with the headroom rule.
+3. Autotuning and kernel compilation are a **black box** - we cannot reproduce our measured
+   argv, so any comparison is "their config versus ours", which we must label as such.
+4. Vendor benchmarks; nothing independently checked on a 16 GB card.
+
+**Test plan (not run yet):** install on this box, let it pick up
+`qwen3.8-27b-IQ4_XS-pure.gguf` and the Inkling GGUF in place, ask `magnitude hardware` and
+`models list` for the context it chooses, then measure with our protocol (2x250 tokens +
+4.2K prefill, GPU verified back at baseline) and compare with our 64K figures - llama.cpp
+b12628 34.95 t/s / 1652 pp, beellama v0.5.0 33.94 / 1269 - remembering theirs is a different
+configured context.
+
+### GooseInfer (Endorpheen/GooseInfer) - **reject (for now)**
+
+A one-author alpha engine written in the Goose language, CUDA + experimental Vulkan, GGUF,
+expert streaming. v0.15.0 (2026-11-27), 6 stars, 0 forks, Apache-2.0, 2 open issues.
+
+- **Linux first**: the tested configuration is Linux x86-64 on an RTX 4070 8.9 / 12 GB, and the
+  binaries require **glibc 2.43**. The Windows archive exists but is labelled experimental, and
+  the Vulkan alpha's "native Windows GPU inference remains unverified" (it was checked under
+  Wine).
+- **Hardcoded profiles, not flags**: Apex 35B at 262144 context with a 6290 MiB expert cache;
+  **Inkling at 36864 context** with 6720 MiB - i.e. Inkling ships **below our 64K floor** - and
+  the recorded CPU masks target a **16-thread** placement (we have 12).
+- Ports 9101/9102/9103, OpenAI-compatible `/v1` plus a native `/completion`.
+- Their numbers are single-response checkpoints on a 4070 12 GB: Inkling 296 prefill / 22
+  decode, Bonsai 648/32.7, Apex 3505/82.1 - none at 64K, so not comparable to ours.
+
+Verdict: the interesting idea (expert streaming in a non-llama.cpp engine) is real, but three
+blockers are objective today - Linux-first with a bleeding-edge glibc, Inkling profile capped at
+36K, and profiles tuned for a 16-thread host. Revisit only if it ships a native Windows CUDA
+build and a >=64K Inkling profile.
+
+### What the class means for us
+
+Three engines now compete on tiered streaming: **atomic-engine** (llama-server-shaped, GGUF in
+place, unreleased since 2026-10-27), **magnitude** (product, own server, widest platform
+support, all three of our families), **NInfer** (own `.ninfer` format, proven faster on Inkling
+prefill at depth). The headroom measurement is the reason to care: our current best fix is
+"pick a context where the driver still behaves", which is a workaround, not a design.

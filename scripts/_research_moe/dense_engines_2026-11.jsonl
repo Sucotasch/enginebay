@@ -10,3 +10,8 @@
 {"label": "b11541/upstream", "engine": "b11541", "ok": true, "load_s": 17, "free_mb": 1088, "tg": 12.66, "runs": [12.55, 12.77], "pp": 823.3, "pp_s": 5.12, "repeat_s": 0.6, "repeat_gain": 8.5}
 {"label": "b12366/upstream", "engine": "b12366", "ok": true, "load_s": 17, "free_mb": 1056, "tg": 13.0, "runs": [12.87, 13.13], "pp": 923.8, "pp_s": 4.57, "repeat_s": 0.57, "repeat_gain": 8.0}
 {"label": "b12628/upstream", "engine": "b12628", "ok": true, "load_s": 10, "free_mb": 1052, "tg": 12.78, "runs": [12.69, 12.87], "pp": 890.1, "pp_s": 4.74, "repeat_s": 0.59, "repeat_gain": 8.0}
+{"label": "bee047/kvarn-pure", "engine": "bee047", "ok": true, "load_s": 22, "free_mb": 114, "tg": 7.8, "runs": [6.45, 9.15], "pp": 806.9, "pp_s": 5.23, "repeat_s": 1.07, "repeat_gain": 4.9}
+{"label": "bee050/kvarn-pure", "engine": "bee050", "ok": true, "load_s": 21, "free_mb": 112, "tg": 14.83, "runs": [15.99, 13.66], "pp": 689.4, "pp_s": 6.12, "repeat_s": 1.04, "repeat_gain": 5.9}
+{"label": "bee050s/kvarn-pure", "engine": "bee050s", "ok": true, "load_s": 21, "free_mb": 171, "tg": 6.1, "runs": [6.1, 6.11], "pp": 56.5, "pp_s": 74.68, "repeat_s": 4.13, "repeat_gain": 18.1}
+{"label": "bee050s/kvarn-pure", "engine": "bee050s", "ok": true, "load_s": 10, "free_mb": 160, "tg": 33.72, "runs": [33.31, 34.13], "pp": 1317.0, "pp_s": 3.2, "repeat_s": 0.72, "repeat_gain": 4.5}
+{"label": "b12628/upstream", "engine": "b12628", "ok": true, "load_s": 17, "free_mb": 993, "tg": 13.38, "runs": [13.46, 13.3], "pp": 906.6, "pp_s": 4.65, "repeat_s": 0.61, "repeat_gain": 7.6}

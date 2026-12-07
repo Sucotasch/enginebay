@@ -1,0 +1,5 @@
+{"label": "heretic_6", "model": "gemma-4-26b-a4b-it-heretic.q4_k_m.gguf", "ctx": 98304, "ok": true, "load_s": 26, "free_mb": 803, "pp": 1074.6, "pp_tokens": 3919, "tg": 51.96, "tg_runs": [51.81, 52.11]}
+{"label": "q6_6", "model": "google_gemma-4-26B-A4B-it-Q6_K_L.gguf", "ctx": 98304, "ok": true, "load_s": 21, "free_mb": 208, "pp": 73.0, "pp_tokens": 3919, "tg": 8.23, "tg_runs": [8.23, 8.23]}
+{"label": "q6_12", "model": "google_gemma-4-26B-A4B-it-Q6_K_L.gguf", "ctx": 98304, "ok": true, "load_s": 15, "free_mb": 166, "pp": 564.6, "pp_tokens": 3919, "tg": 30.11, "tg_runs": [29.78, 30.44]}
+{"label": "q6_18", "model": "google_gemma-4-26B-A4B-it-Q6_K_L.gguf", "ctx": 98304, "ok": true, "load_s": 15, "free_mb": 3941, "pp": 378.8, "pp_tokens": 3919, "tg": 21.45, "tg_runs": [21.76, 21.15]}
+{"label": "q6_24", "model": "google_gemma-4-26B-A4B-it-Q6_K_L.gguf", "ctx": 98304, "ok": true, "load_s": 17, "free_mb": 7837, "pp": 282.3, "pp_tokens": 3919, "tg": 17.06, "tg_runs": [17.78, 16.34]}

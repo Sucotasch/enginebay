@@ -1,9 +1,9 @@
 {
   "Qwen3.6-27B": {
-    "params": "-c 98304 -ngl 99 -b 2048 -ub 512 --kv-unified --cache-type-k q4_0 --cache-type-v q4_0 -t 5 --flash-attn on --reasoning off --temp 1.0 --min-p 0.05 --top-p 0.95 --top-k 64",
+    "params": "-c 90112 -ngl 99 -b 2048 -ub 512 --kv-unified --cache-type-k q4_0 --cache-type-v q4_0 -t 5 --flash-attn on --reasoning off --temp 1.0 --min-p 0.05 --top-p 0.95 --top-k 64",
     "host": "127.0.0.1",
     "port": "8080",
-    "desc": "Dense Qwen3.6-27B (hybrid DeltaNet + GQA) on the UPSTREAM llama.cpp engine. Pair with a Qwen3.6-27B GGUF (IQ4_XS fits 16 GB). General chat baseline; --reasoning off is required on this arch. 96K, q4_0 KV."
+    "desc": "Dense Qwen3.6-27B (hybrid DeltaNet + GQA) on the UPSTREAM llama.cpp engine. Pair with a Qwen3.6-27B GGUF (IQ4_XS fits 16 GB). General chat baseline; --reasoning off is required on this arch. 96K, q4_0 KV. 88K is the measured stable ceiling on this card (2026-11-26): 96K leaves 39-193 MB free and 4 of 10 runs fall into a -22% slow mode, while 64-88K gave 33.4-34.7 t/s in 13 runs without a single slow draw."
   },
   "Agentic AI": {
     "params": "-c 98304 -np 1 -fa on -t 5 -ctk q4_0 -ctv q4_0 -b 512 -ub 512 --kv-unified --n-cpu-moe 20 -ngl 99 --jinja --warmup --temp 1.0 --min-p 0.05 --top-p 0.95 --top-k 64 --reasoning off",
@@ -18,40 +18,40 @@
     "desc": "LEGACY Gemma-4 MoE config with --no-mmap (a BEE LLAMA-only flag; upstream uses --load-mode). Superseded by the tuned (Bee MoE) / (MoE cache) presets — kept for reference."
   },
   "Qwen3.6-27B (Bee KVarN)": {
-    "params": "-c 98304 -ngl 99 -b 2048 -ub 512 --kv-unified --cache-type-k kvarn5 --cache-type-v kvarn4 --kv-tail-tokens 1024 -t 5 --flash-attn on --reasoning off --temp 1.0 --min-p 0.05 --top-p 0.95 --top-k 64",
+    "params": "-c 90112 -ngl 99 -b 2048 -ub 512 --kv-unified --cache-type-k kvarn5 --cache-type-v kvarn4 --kv-tail-tokens 1024 -t 5 --flash-attn on --reasoning off --temp 1.0 --min-p 0.05 --top-p 0.95 --top-k 64",
     "host": "127.0.0.1",
     "port": "8080",
-    "desc": "Dense Qwen3.6-27B on the BEE LLAMA engine with KVarN KV compression (kvarn5/kvarn4 + 1024-token F16 tail) — frees VRAM vs q4_0. Pair with a Qwen3.6-27B GGUF readable by beellama (IQ4_XS; not the ik-quants)."
+    "desc": "Dense Qwen3.6-27B on the BEE LLAMA engine with KVarN KV compression (kvarn5/kvarn4 + 1024-token F16 tail) — frees VRAM vs q4_0. Pair with a Qwen3.6-27B GGUF readable by beellama (IQ4_XS; not the ik-quants). 88K is the measured stable ceiling on this card (2026-11-26): 96K leaves 39-193 MB free and 4 of 10 runs fall into a -22% slow mode, while 64-88K gave 33.4-34.7 t/s in 13 runs without a single slow draw."
   },
   "Qwen3.8-27B (Bee KVarN MTP)": {
-    "params": "-c 100000 -np 1 -ngl 99 -b 1024 -ub 256 --kv-unified --cache-type-k kvarn5 --cache-type-v kvarn4 --kv-tail-tokens 1024 -t 5 -tb 6 --flash-attn on --spec-type draft-mtp --spec-draft-n-max 2 --reasoning auto --jinja --chat-template-file configs/qwen3.8_sharp_chat_template.jinja --chat-template-kwargs \"{\\\"preserve_thinking\\\": true, \\\"reasoning_effort\\\":\\\"medium\\\"}\" --temp 1.0 --min-p 0.0 --top-p 0.95 --top-k 20 --presence-penalty 0.0 --repeat-penalty 1.0 --no-mmproj-offload",
+    "params": "-c 90112 -np 1 -ngl 99 -b 1024 -ub 256 --kv-unified --cache-type-k kvarn5 --cache-type-v kvarn4 --kv-tail-tokens 1024 -t 5 -tb 6 --flash-attn on --spec-type draft-mtp --spec-draft-n-max 2 --reasoning auto --jinja --chat-template-file configs/qwen3.8_sharp_chat_template.jinja --chat-template-kwargs \"{\\\"preserve_thinking\\\": true, \\\"reasoning_effort\\\":\\\"medium\\\"}\" --temp 1.0 --min-p 0.0 --top-p 0.95 --top-k 20 --presence-penalty 0.0 --repeat-penalty 1.0 --no-mmproj-offload",
     "host": "127.0.0.1",
     "port": "8080",
-    "desc": "Dense Qwen3.8-27B (qwen35) on BEE LLAMA: KVarN KV + MTP speculative draft (n_max 2) + sharp chat template with medium reasoning effort. Fastest Bee dense variant; needs an IQ4_XS-class file that fits ALONGSIDE the draft. --reasoning auto is required (tools break with off)."
+    "desc": "Dense Qwen3.8-27B (qwen35) on BEE LLAMA: KVarN KV + MTP speculative draft (n_max 2) + sharp chat template with medium reasoning effort. Fastest Bee dense variant; needs an IQ4_XS-class file that fits ALONGSIDE the draft. --reasoning auto is required (tools break with off). 88K for the same headroom reason as the pure preset (96K is a coin flip on this card)."
   },
   "Qwen3.8-27B (Bee KVarN pure)": {
-    "params": "-c 98304 -np 1 -ngl 99 -b 1024 -ub 256 --kv-unified --cache-type-k kvarn5 --cache-type-v kvarn4 --kv-tail-tokens 1024 -t 5 -tb 6 --flash-attn on --jinja --reasoning auto --temp 1.0 --min-p 0.0 --top-p 0.95 --top-k 20 --presence-penalty 0.0 --repeat-penalty 1.0 --no-mmproj-offload",
+    "params": "-c 90112 -np 1 -ngl 99 -b 1024 -ub 256 --kv-unified --cache-type-k kvarn5 --cache-type-v kvarn4 --kv-tail-tokens 1024 -t 5 -tb 6 --flash-attn on --jinja --reasoning auto --temp 1.0 --min-p 0.0 --top-p 0.95 --top-k 20 --presence-penalty 0.0 --repeat-penalty 1.0 --no-mmproj-offload",
     "host": "127.0.0.1",
     "port": "8080",
-    "desc": "Dense Qwen3.8-27B (qwen35) on BEE LLAMA, no speculation: KVarN KV, 96K, --reasoning auto + --jinja required. The beellama flagship for daily chat on IQ4_XS-class files (the IQ4_KT trellis quant needs ik_llama)."
+    "desc": "Dense Qwen3.8-27B (qwen35) on BEE LLAMA, no speculation: KVarN KV, 96K, --reasoning auto + --jinja required. The beellama flagship for daily chat on IQ4_XS-class files (the IQ4_KT trellis quant needs ik_llama). 88K (not 96K): measured 2026-11-26, the dense 27B leaves only 39-193 MB free at 96K and 4 of 10 runs fall into a -22% slow mode, while 88K keeps ~370 MB and 10 of 10 runs fast at the same 33.8-34.7 t/s."
   },
   "Qwen3.8-27B (llama.cpp upstream)": {
-    "params": "-c 98304 -np 1 -ngl 99 -b 2048 -ub 512 --kv-unified --cache-type-k q4_0 --cache-type-v q4_0 -t 5 -tb 6 --flash-attn on --jinja --reasoning auto --load-mode none --override-tensor \"blk\\\\.(6|14|22|30|38|46|54|62)\\\\.ffn_.*=CPU\" --temp 1.0 --min-p 0.0 --top-p 0.95 --top-k 20 --presence-penalty 0.0 --repeat-penalty 1.0 --no-mmproj-offload",
+    "params": "-c 90112 -np 1 -ngl 99 -b 2048 -ub 512 --kv-unified --cache-type-k q4_0 --cache-type-v q4_0 -t 5 -tb 6 --flash-attn on --jinja --reasoning auto --load-mode none --override-tensor \"blk\\\\.(6|14|22|30|38|46|54|62)\\\\.ffn_.*=CPU\" --temp 1.0 --min-p 0.0 --top-p 0.95 --top-k 20 --presence-penalty 0.0 --repeat-penalty 1.0 --no-mmproj-offload",
     "host": "127.0.0.1",
     "port": "8080",
-    "desc": "Dense Qwen3.8-27B on the UPSTREAM engine: 8 FFN layers offloaded to CPU (--override-tensor) to fit 96K. Measured ~12 t/s — CPU-FFN-bound on this machine; use only when the upstream engine is required, 'ik_llama pure' is ~3x faster."
+    "desc": "Dense Qwen3.8-27B on the UPSTREAM engine: 8 FFN layers offloaded to CPU (--override-tensor) to fit 96K. Measured ~12 t/s — CPU-FFN-bound on this machine; use only when the upstream engine is required, 'ik_llama pure' is ~3x faster. 88K is the measured stable ceiling on this card (2026-11-26): 96K leaves 39-193 MB free and 4 of 10 runs fall into a -22% slow mode, while 64-88K gave 33.4-34.7 t/s in 13 runs without a single slow draw."
   },
   "Qwen3.8-27B (ik_llama MTP)": {
-    "params": "-c 98304 -np 1 -ngl 99 -b 1024 -ub 256 --cache-type-k q4_0 --cache-type-v q4_0 -t 5 -tb 6 --flash-attn on --spec-type mtp:n_max=2 --jinja --reasoning auto --temp 1.0 --min-p 0.0 --top-p 0.95 --top-k 20 --presence-penalty 0.0 --repeat-penalty 1.0 --no-mmproj-offload",
+    "params": "-c 90112 -np 1 -ngl 99 -b 1024 -ub 256 --cache-type-k q4_0 --cache-type-v q4_0 -t 5 -tb 6 --flash-attn on --spec-type mtp:n_max=2 --jinja --reasoning auto --temp 1.0 --min-p 0.0 --top-p 0.95 --top-k 20 --presence-penalty 0.0 --repeat-penalty 1.0 --no-mmproj-offload",
     "host": "127.0.0.1",
     "port": "8080",
-    "desc": "Dense Qwen3.8-27B on IK_LLAMA with MTP speculative decoding (mtp:n_max=2). Faster than pure when it fits: pair with an IQ4_XS-class file — the 14 GB IQ4_KT + draft measured only up to 48K context; fall back to 'ik_llama pure' at 96K."
+    "desc": "Dense Qwen3.8-27B on IK_LLAMA with MTP speculative decoding (mtp:n_max=2). Faster than pure when it fits: pair with an IQ4_XS-class file — the 14 GB IQ4_KT + draft measured only up to 48K context; fall back to 'ik_llama pure' at 96K. 88K is the measured stable ceiling on this card (2026-11-26): 96K leaves 39-193 MB free and 4 of 10 runs fall into a -22% slow mode, while 64-88K gave 33.4-34.7 t/s in 13 runs without a single slow draw."
   },
   "Qwen3.8-27B (ik_llama pure)": {
-    "params": "-c 98304 -np 1 -ngl 99 -b 1024 -ub 256 --cache-type-k q4_0 --cache-type-v q4_0 -t 5 -tb 6 --flash-attn on --jinja --reasoning auto --temp 1.0 --min-p 0.0 --top-p 0.95 --top-k 20 --presence-penalty 0.0 --repeat-penalty 1.0 --no-mmproj-offload",
+    "params": "-c 90112 -np 1 -ngl 99 -b 1024 -ub 256 --cache-type-k q4_0 --cache-type-v q4_0 -t 5 -tb 6 --flash-attn on --jinja --reasoning auto --temp 1.0 --min-p 0.0 --top-p 0.95 --top-k 20 --presence-penalty 0.0 --repeat-penalty 1.0 --no-mmproj-offload",
     "host": "127.0.0.1",
     "port": "8080",
-    "desc": "THE flagship: dense Qwen3.8-27B on IK_LLAMA, measured 35.9 t/s @ 96K. Pair with the IQ4_KT/KS trellis quant (only ik_llama reads ggml type 144). --reasoning auto + --jinja required. Daily driver."
+    "desc": "THE flagship: dense Qwen3.8-27B on IK_LLAMA, measured 35.9 t/s @ 96K. Pair with the IQ4_KT/KS trellis quant (only ik_llama reads ggml type 144). --reasoning auto + --jinja required. Daily driver. 88K is the measured stable ceiling on this card (2026-11-26): 96K leaves 39-193 MB free and 4 of 10 runs fall into a -22% slow mode, while 64-88K gave 33.4-34.7 t/s in 13 runs without a single slow draw."
   },
   "Gemma4 (Bee q5_0 tail)": {
     "params": "-c 98304 -np 1 -fa on -t 5 -ctk q5_0 -ctv q5_0 --kv-tail-tokens 1024 -b 512 -ub 512 --kv-unified --n-cpu-moe 20 -ngl 99 --jinja --warmup --temp 1.0 --min-p 0.05 --top-p 0.95 --top-k 64 --reasoning off",
@@ -88,5 +88,11 @@
     "host": "127.0.0.1",
     "port": "8888",
     "desc": "Looped 26B MoE (3.4B active, 48 layer visits) by Thinking Machines. Context 64K is the AGENT MINIMUM (Hermes needs >= 64K) - anything shorter is useless to us. That is exactly this model's problem on this box: prefill is quadratic in depth (3.5K 470 t/s, 7K 443, 14K 208; a 51K prompt did not finish in 30 min), so a 64K prompt costs roughly 20+ minutes of prefill before the first token. Decode 31 t/s under ordinary desktop load is fine; the prefill is not. Treat this preset as a quality reference for short experiments, NOT as an agent workhorse, until Strata/llama.cpp improve prefill. Strongest coding/agentic model in our class on benchmarks (SWEBench Pro v2 Hard 77.9 / DeepSWE 48.2 vs 73.8 / 42.2 for Qwen3.8-27B). REQUIRES llama.cpp >= b12600 (arch inkling2_loop; b12628 installed) and f16 KV. --n-cpu-moe 6 is the VRAM-edge optimum (4 spills: 7 t/s). No DSpark drafter yet (shape mismatch with this GGUF)."
+  },
+  "Qwen4-35B-A3B (MoE)": {
+    "params": "-c 196608 -np 1 -ngl 99 -fa on -t 5 -tb 6 -b 2048 -ub 512 --kv-unified -ctk q8_0 -ctv q8_0 -ot per_layer_token_embd=CPU --n-cpu-moe 20 --fit off --jinja --reasoning auto --reasoning-effort high --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0 --presence-penalty 0.0 --repeat-penalty 1.0",
+    "host": "127.0.0.1",
+    "port": "8888",
+    "desc": "Qwen4-35B-A3B Q4_K_M (qwen4exp, 36.1 GB, 256 experts x8, 1M native), port 8888, 192K. MEASURED 2026-12-07 on b13045: 34.6 t/s decode and 542 t/s prefill at 4K, 996 MB free; real 185,636-token prompt (96.7% of the window) prefilled at 735 t/s in 252 s with 28.4 t/s decode after the fill. PLE (14.08 GB) on the CPU via -ot per_layer_token_embd=CPU, 20 expert layers offloaded. Verified alternatives: 64K + --n-cpu-moe 16 = 42.1 t/s; 128K + 20 = 35.7 t/s (2.1 GB free); 256K + 24 = 29.2 t/s and a real 249,644-token prompt works (24.7 t/s after fill). Keep --fit off or the PLE override is ignored (#33908). Do NOT enable draft-mtp on this file: its 7 MB nextn head costs ~8 t/s; the official mtp-*-Q4_0 sidecar is the only real drafter. Needs llama.cpp with qwen4exp: b13004 minimum, tested b13045. Thinking is on; --reasoning-effort low/off for fast answers."
   }
 }
