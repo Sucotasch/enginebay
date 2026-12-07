@@ -899,3 +899,74 @@ place, unreleased since 2026-10-27), **magnitude** (product, own server, widest 
 support, all three of our families), **NInfer** (own `.ninfer` format, proven faster on Inkling
 prefill at depth). The headroom measurement is the reason to care: our current best fix is
 "pick a context where the driver still behaves", which is a workaround, not a design.
+
+## 14. Three projects aimed exactly at our problem (2026-12-07)
+
+All three attack the wall we measured: a 35B-A3B MoE whose weights + PLE do not fit 16 GB, and
+a KV/attention bill that grows with context. They differ in how much they ask of us.
+
+### SmallTide (raspy135) - **watch + test; the most complete answer to our exact box**
+
+Rust, MIT, 65 stars, v0.3.3 (2026-12-07), Windows and Linux one-line install. Runs
+**Qwen4-35B-A3B and Inkling-2-Mini** with adaptive expert residency; our card is named in the
+requirements ("RTX 40-series Ada `sm_89`: RTX 4060 Ti 16 GB, **4070 Ti SUPER**, 4080, 4090").
+
+What it does that we cannot:
+- **DXGI residency budget on Windows** instead of trusting `hipMemGetInfo`/CUDA's "free" figure
+  - this is precisely the lie we measured when 96K left 39-193 MB and the driver decided what
+  stayed resident. It probes copy bandwidth per 256 MiB window and sizes pools to what is
+  really dedicated.
+- Loop-aware priors for Inkling (the 3x-executed Loop Core stays resident, ~98% hit rate), and
+  a two-stage miss path: warm host tier + 4 KB direct NVMe reads (`FILE_FLAG_NO_BUFFERING`),
+  DMA + on-GPU spin-wait rescue.
+- Lossless DFlash2/DSpark drafting; OpenAI API on `:8000`; a live expert map at `/expert-map`.
+
+Costs and caveats:
+- It **does not eat our GGUF**: it wants the native HF checkpoint (`RadixArk/Qwen4-35B-A3B-NVFP4`,
+  46.9 GB) plus an auto-packed `experts_nvfp4.stide` (16.9 GB) - ~64 GB of new disk, since PLE
+  (19.1 GB) is read zero-copy from NVMe.
+- **It is approximate by design**: on 16 GB cards the miss gates skip experts and renormalise
+  (1.2-5.6% skipped weight), with ~96% top-1 agreement against the exact model. Their own
+  framing: "~96% top-1 agreement ... without 3-bit GGUF degradation".
+- Its 16 GB numbers come from an RTX 5070 Ti (108.8 prose / 136.4 code tok/s, ~1.8K tok/s
+  prefill at 8K, 14.05 GiB VRAM, 32 GB RAM), not from us.
+
+### seppia (empatraai) - **watch + test; the most compatible with our model library**
+
+Single-binary C++20/CUDA for Qwen4-35B-A3B and Inkling-2-Mini, native **Windows** build,
+targets `sm_86 / sm_89 / sm_120a`, v0.5.0-empatra.1 (2026-12-05), Windows x64 zip 530 MB.
+
+- **Reads GGUF directly**: `seppia serve Qwen4-...-UD-IQ4_XS-00001-of-00002.gguf --drafter
+  dflash2 --quant kv=seal2 --embed-host --ctx 1048576`. `--embed-host` keeps the 20.5B PLE
+  table in host RAM at 0.00 GiB VRAM - the same trick we do with `-ot`, but native.
+- **`--vram-budget`**: documents running that GGUF with **128K context on 12 GiB and 16 GiB**
+  via an on-device per-expert LRU cache; 1M context on 24 GiB with SealKV KV compression.
+- OpenAI-compatible server + built-in chat UI.
+- Caveats: two days old, 8 stars, **no license**, one release asset, and it asks for the
+  `UD-IQ4_XS` shard (~31 GB) rather than our Q4_K_M - so either a new download or an
+  experiment to see whether it accepts our file.
+
+### BasinKV (zellige-ai) - **reject for now**
+
+Python + CUDA/ROCm/Metal research project (212 stars, v0.1.1), "bounded-VRAM sparse KV-cache
+serving". The llama.cpp path is a **pinned wiring patch on commit 15dd330d5 plus a CUDA core
+copied into `ggml/src/ggml-cuda/`**, i.e. we would have to build and maintain a fork instead of
+using the nightlies. Its own table scopes the llama.cpp use case to **"Local long context (64K
+to 256K+) on 24 GB to 80 GB GPUs"**. Quality is approximate sparse attention (Quest/SphereIndex;
+they report raising 128K RULER from 0/5 to 5/5 with `alpha=0.25`, and "matched uncompressed
+BF16 runner-up logit margins" in an H100 ablation).
+
+Why reject: **our bottleneck is weights, not KV.** On Qwen4 the hybrid QSA+GDN KV is ~10 KiB/token
+at Q8_0, so 192K costs ~2 GB; on the dense 27B an 88K Q4_0 KV is ~1.4 GB. Shrinking KV does not
+buy us the 14 GB of PLE or the 20 GB of experts. It would be a real option only if we moved to
+a 24 GB+ card, where it could hold 256K+ natively.
+
+### Suggested order of experiments
+
+1. **seppia** first: it is GGUF-native, has a native sm_89 Windows build, and its `--vram-budget`
+   path matches our Qwen4 use case. One 31 GB download and one smoke test settle whether its
+   "128K on 16 GiB" claim holds and what quality it gives.
+2. **SmallTide** second: bigger commitment (~64 GB of checkpoint + sidecar) and explicitly
+   approximate, but it is the only candidate that fixes the Windows residency accounting we
+   measured, and it targets our card by name.
+3. BasinKV only with a 24 GB+ card.

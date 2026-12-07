@@ -769,3 +769,36 @@ prompt twice, same server, different output) on BOTH variants. Since it hits two
 model files, it is the engine/server path (MoE reduction order with host experts, plus
 `--warmup`), not model damage. Any A/B that needs bit-exact repeats must not rely on temp 0
 alone - or must confirm determinism on the engine under test first.
+
+### Qwen3.8-27B: which of the four files survives (2026-12-07)
+
+Four 27B dense files on disk, 65 blocks each, all `qwen35`. The tensor mix decides most of it:
+
+| File | On disk | Content | Verdict |
+|---|---:|---|---|
+| `Qwen3.8-27B.i1-IQ4_KT-attn_qkv-IQ4_KS-MTP` | 14.99 GB | trellis `ft145` (ggml 144/145) | **keep** - the only file ik_llama can read |
+| `qwen3.8-27b-IQ4_XS-pure` | 14.53 GB | 14.51 GB of **pure IQ4_XS** | **keep** - the llama.cpp/beellama file |
+| `Qwen3.8-27B-i1-IQ4_XS-GGUF-Smaller` | 13.54 GB | **IQ3_S 7.47 GB** + IQ4_XS 3.22 + Q6_K 1.04 | **drop** - more than half the model below Q4 |
+| `Qwen3.8-27B-ZB4.00-MIN-v5.1-IQ4_XS` | 13.68 GB | IQ4_XS 5.96 + **IQ3_S 3.04** + IQ4_NL 1.57 + **IQ3_XXS 1.33** | **drop** - ~4.4 GB below Q4 |
+
+The two "mix" quants are size-targeted recipes, not different models; they violate our floor
+(never below Q4 / Q4XS), so they go without benchmarking.
+
+Measured at our dense ceiling (88K = 90112, 4.2K prefill, two 250-token generations):
+
+| Config | free VRAM | prefill | decode |
+|---|---:|---:|---:|
+| ik_llama + trellis (`-b 1024 -ub 256`, q4_0 KV) | 694 MB | 1221 | **35.08** |
+| llama.cpp b13045 + pure, no FFN offload | 263 MB | **1609** | 36.10 (too thin) |
+| llama.cpp b13045 + pure, 8 FFN on CPU | 1331 MB | 773 | **13.68** |
+
+Consequences:
+- **At 88K only ik_llama + trellis is both fast and safe** (694 MB free, 35.08 t/s, 1221 pp).
+  llama.cpp on the pure file is quicker on paper (36.1 / 1609) but leaves 263 MB, i.e. inside
+  the bimodal zone we documented, so it is not usable as a preset at that context.
+- **The `(llama.cpp upstream)` preset was the worst of the three**: 88K + eight CPU FFN layers
+  = 13.68 t/s. At 64K the same file with no offload gives **34.95 t/s / 1652 pp at 609 MB
+  free** (measured 2026-11-26), so the preset moves to 64K without `--override-tensor`.
+- Keeping both files costs 29.5 GB but buys two real roles: pure IQ4_XS at 64K on
+  llama.cpp/beellama (best prefill, 1652 t/s) and trellis at 88K on ik_llama (best safe
+  long-context decode). Dropping either one loses that role.

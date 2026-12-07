@@ -36,10 +36,10 @@
     "desc": "Dense Qwen3.8-27B (qwen35) on BEE LLAMA, no speculation: KVarN KV, 96K, --reasoning auto + --jinja required. The beellama flagship for daily chat on IQ4_XS-class files (the IQ4_KT trellis quant needs ik_llama). 88K (not 96K): measured 2026-11-26, the dense 27B leaves only 39-193 MB free at 96K and 4 of 10 runs fall into a -22% slow mode, while 88K keeps ~370 MB and 10 of 10 runs fast at the same 33.8-34.7 t/s."
   },
   "Qwen3.8-27B (llama.cpp upstream)": {
-    "params": "-c 90112 -np 1 -ngl 99 -b 2048 -ub 512 --kv-unified --cache-type-k q4_0 --cache-type-v q4_0 -t 5 -tb 6 --flash-attn on --jinja --reasoning auto --load-mode none --override-tensor \"blk\\\\.(6|14|22|30|38|46|54|62)\\\\.ffn_.*=CPU\" --temp 1.0 --min-p 0.0 --top-p 0.95 --top-k 20 --presence-penalty 0.0 --repeat-penalty 1.0 --no-mmproj-offload",
+    "params": "-c 65536 -np 1 -ngl 99 -b 2048 -ub 512 --kv-unified --cache-type-k q4_0 --cache-type-v q4_0 -t 5 -tb 6 --flash-attn on --jinja --reasoning auto --load-mode none --temp 1.0 --min-p 0.0 --top-p 0.95 --top-k 20 --presence-penalty 0.0 --repeat-penalty 1.0 --no-mmproj-offload",
     "host": "127.0.0.1",
     "port": "8080",
-    "desc": "Dense Qwen3.8-27B on the UPSTREAM engine: 8 FFN layers offloaded to CPU (--override-tensor) to fit 96K. Measured ~12 t/s — CPU-FFN-bound on this machine; use only when the upstream engine is required, 'ik_llama pure' is ~3x faster. 88K is the measured stable ceiling on this card (2026-11-26): 96K leaves 39-193 MB free and 4 of 10 runs fall into a -22% slow mode, while 64-88K gave 33.4-34.7 t/s in 13 runs without a single slow draw."
+    "desc": "Dense Qwen3.8-27B (qwen35, IQ4_XS pure) on the UPSTREAM engine, port 8080, 64K, no FFN offload: measured 2026-11-26 at 34.95 t/s decode / 1652 t/s prefill with 609-644 MB free - the best prefill of our dense presets. Do NOT mix this with 88K: at 88K the file needs eight FFN layers on the CPU and collapes to 13.68 t/s (measured 2026-12-07), so for 88K use the ik_llama+trellis preset instead. Requires upstream llama.cpp b13004+ (tested b13045)."
   },
   "Qwen3.8-27B (ik_llama MTP)": {
     "params": "-c 90112 -np 1 -ngl 99 -b 1024 -ub 256 --cache-type-k q4_0 --cache-type-v q4_0 -t 5 -tb 6 --flash-attn on --spec-type mtp:n_max=2 --jinja --reasoning auto --temp 1.0 --min-p 0.0 --top-p 0.95 --top-k 20 --presence-penalty 0.0 --repeat-penalty 1.0 --no-mmproj-offload",

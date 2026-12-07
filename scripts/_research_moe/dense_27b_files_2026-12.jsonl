@@ -1,0 +1,3 @@
+{"label": "ik_trellis", "model": "Qwen3.8-27B.i1-IQ4_KT-attn_qkv-IQ4_KS-MTP.gguf", "engine": "15dddc6", "ctx": 90112, "ok": true, "load_s": 18, "free_mb": 694, "pp": 1220.6, "pp_tokens": 4258, "tg": 35.08, "tg_runs": [34.82, 35.33]}
+{"label": "lcpp_pure", "model": "qwen3.8-27b-IQ4_XS-pure.gguf", "engine": "b13045-cuda-13.5", "ctx": 90112, "ok": true, "load_s": 16, "free_mb": 1331, "pp": 772.7, "pp_tokens": 4258, "tg": 13.68, "tg_runs": [13.7, 13.67]}
+{"label": "lcpp_pure_noffn", "model": "qwen3.8-27b-IQ4_XS-pure.gguf", "engine": "b13045-cuda-13.5", "ctx": 90112, "ok": true, "load_s": 9, "free_mb": 263, "pp": 1608.9, "pp_tokens": 4258, "tg": 36.1, "tg_runs": [35.93, 36.27]}

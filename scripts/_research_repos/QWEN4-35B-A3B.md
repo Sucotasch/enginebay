@@ -246,3 +246,27 @@ doubling the window. 1M is out of reach on 16 GB: that much KV alone would be ~1
 
 An earlier run that "failed at 180K" was my own prompt generator overshooting the window
 (~230K tokens through a 192K slot); the same slot accepted 185,636 tokens fine.
+
+## 10. File revision status (checked 2026-12-07 19:40 local)
+
+The official checkpoint got a new commit **`e45bb9529f2e` "Update MTP weights (1207)"** at
+2026-12-07 12:22 UTC - about three hours before this check. Only the **MTP module** changed;
+the base weights did not, so every measurement in sections 8 and 9 still applies (they were
+taken without usable MTP anyway).
+
+GGUF conversions are behind:
+
+| Repo | lastModified | vs the MTP commit |
+|---|---|---|
+| `ggml-org/Qwen4-35B-A3B-GGUF` | 2026-12-05 | older |
+| `lmstudio-community/Qwen4-35B-A3B-GGUF` (our file) | 2026-12-04 | older - has the 7 MB nextn stub |
+| **`unsloth/Qwen4-35B-A3B-GGUF`** | **2026-12-07 14:07** | **newer than the commit** - likely carries the new MTP |
+
+So:
+- Our `Q4_K_M` is the **4 December revision**; its nextn head is the stub that costs ~8 t/s.
+- The "do not enable draft-mtp" note is **file-specific**. When a GGUF from >= 2026-12-07 12:22
+  is available (unsloth already is; ggml-org and lmstudio-community are not), retest
+  `--spec-type draft-mtp` with `--spec-draft-n-max 1` and then 3 (issue #33673 crashes at
+  depth >= 2 on CUDA). Only then decide whether the MTP path belongs in the preset.
+- Variants for third-party engines (seppia's `UD-IQ4_XS`, SmallTide's `NVFP4` checkpoint) are
+  built from pre-update revisions; do not download them until the ecosystem re-converts.
