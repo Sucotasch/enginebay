@@ -1,0 +1,7 @@
+{"label": "base64", "ctx": 65536, "free_before": 15512, "ok": true, "load_s": 21, "free_mb": 2771, "pp_small": 655.2, "pp_deep": 861.7, "pp_deep_tokens": 12265, "tg": 38.65, "tg_runs": [38.39, 38.91]}
+{"label": "r22_64", "ctx": 65536, "free_before": 15528, "ok": true, "load_s": 13, "free_mb": 1979, "pp_small": 901.6, "pp_deep": 1293.1, "pp_deep_tokens": 12265, "tg": 39.74, "tg_runs": [38.58, 40.9]}
+{"label": "r22_128", "ctx": 131072, "free_before": 15511, "ok": true, "load_s": 13, "free_mb": 745, "pp_small": 891.5, "pp_deep": 1373.3, "pp_deep_tokens": 24501, "tg": 40.17, "tg_runs": [39.53, 40.82]}
+{"label": "r26_64", "ctx": 65536, "free_before": 15528, "ok": true, "load_s": 15, "free_mb": 3834, "pp_small": 724.3, "pp_deep": 1020.3, "pp_deep_tokens": 12265, "tg": 32.48, "tg_runs": [33.1, 31.85]}
+{"label": "r24_192", "ctx": 196608, "free_before": 15516, "ok": true, "load_s": 13, "free_mb": 443, "pp_small": 814.9, "pp_deep": 1282.9, "pp_deep_tokens": 36737, "tg": 35.78, "tg_runs": [34.47, 37.1]}
+{"label": "r22_64_mtp", "ctx": 65536, "free_before": 15534, "ok": true, "load_s": 13, "free_mb": 705, "pp_small": 857.4, "pp_deep": 1224.0, "pp_deep_tokens": 12265, "tg": 35.6, "tg_runs": [35.23, 35.97]}
+{"label": "r28_192", "ctx": 196608, "free_before": 15531, "ok": true, "load_s": 15, "free_mb": 2237, "pp_small": 671.5, "pp_deep": 1021.5, "pp_deep_tokens": 36737, "tg": 29.66, "tg_runs": [29.82, 29.5]}

@@ -1,0 +1,48 @@
+# BACKLOG — what we build next, and what we take from the research
+
+Rule 0 (AGENTS.md): an engine runs a standard GGUF in place. Everything below respects it.
+
+Sources: `IDEAS.md` (A–G), `REVIEW.md` §14–§19. "Steal" = reimplement the idea in our launcher,
+not the code (their licences differ: Unsloth AGPL, Quartermaster MIT, giga-strata unknown).
+
+## 1. Engine integration (real targets)
+
+| # | Engine | Why it passes Rule 0 | What it brings | Steps |
+|---|---|---|---|---|
+| E1 | **seppia** (sfumato-ai; `timoncool` fork for Windows) | reads GGUF directly (`serve <file.gguf> --quant kv=seal2 --embed-host --ctx N`) | GGUF-native, `--embed-host` = PLE in RAM at 0 GiB VRAM (our trick, built in), `--vram-budget` for 12/16 GiB, SealKV, 1M ctx, OpenAI + Anthropic endpoints, `warmup`/`doctor` | 1) take the Windows build (upstream 530 MB, or the fork's 606 MB with MSVC/CUDA-13.5 fixes); 2) `ENGINES` entry + `default_params`; 3) smoke test on OUR Q4 file at 64K (no conversion, by design); 4) measure decode/prefill vs llama.cpp; 5) preset with `--vram-budget 16gb` |
+| E2 | **atomic-engine** | drop-in `llama-server` binary (no conversion) | same CLI as our engines, drop-in for the existing presets | 1) confirm the Windows archive layout; 2) `ENGINES` entry with `classify()` like beellama; 3) run one of our existing MoE presets unchanged; 4) compare against the current engine on the same file |
+
+Test order: E1 smoke first (it is the one with a real capability gap — 16 GiB budget), E2 is
+cheap because it needs no new argv shape.
+
+## 2. Launcher features worth stealing (from today's five launchers)
+
+| # | Feature | From | Why it matters here | Effort |
+|---|---|---|---|---|
+| F1 | **Prefix warmup / parking**: send the agent's system+tools prompt once at start, park it in the prompt cache (and on disk when the engine allows) | seppia `warmup` | 0.97 s → 0.40 s TTFT on every new conversation; we already pay `--cache-ram` 8 GB, this fills it | S |
+| F2 | **`doctor`**: one command that reports GPU, sidecars (mmproj/mtp/dflash), KV cache path, model files, engine version, live VRAM | seppia `doctor` | replaces three ad-hoc preflights we keep repeating | S |
+| F3 | **Context picker with a memory estimate per option**, remembered per model | official ggml-org/Llama-Windows | cheapest real version of the fit planner; stops the "96K looked fine" class of mistakes | S-M |
+| F4 | **Fit planner**: from the GGUF header price dense + experts + KV (per architecture: SWA / recurrent / GQA / intervals) + compute buffer + vision tower, and suggest `--n-cpu-moe` from the model's own expert byte fraction; re-plan live when ctx or split changes | giga-strata, Quartermaster | turns the 600 MB headroom law into UI instead of a paragraph in AGENTS.md | M |
+| F5 | **Memory-bounded multi-model serving**: keep models loaded while they fit, 1 GiB safety margin, LRU eviction, admission and shed ceilings kept different | Llama-Windows, Quartermaster (lesson already in AGENTS.md) | our launcher is one-model-at-a-time with ports; this is the scheduler we sketched | M-L |
+| F6 | **Editable argv, two-way**: every computed value is a field, the command line syncs both ways, flags we do not model are preserved verbatim | Quartermaster | we keep presets as opaque strings today; this makes them inspectable | M |
+| F7 | **Auto-tuner with a quality gate**: Bayesian (Optuna TPE) search over threads/batch/ubatch/fit/KV/draft, trials that change the cache validated by `llama-perplexity` against a baseline | llama-launcher | replaces our manual `--n-cpu-moe` ladders; also try upstream `scripts/moe-cache-tune.py` first | M |
+| F8 | **Live VRAM from D3DKMT + PDH** (NVIDIA/AMD/Intel) | Quartermaster | `engine_diag.vram` covers NVIDIA via PDH+DXGI; D3DKMT adds AMD | S |
+| F9 | **Router key even on localhost**, dashboard bound to 127.0.0.1 | LlamaForge | our router/HTTP server is reachable from any page in a browser | S |
+| F10 | **HF cache as a model source**: list models already in `~/.cache/huggingface` next to our own library | Llama-Windows | users already have GGUFs downloaded by other tools | S |
+
+Priorities: **F1, F2** now (small, daily value); **F3, F4** next (the planner is the biggest
+quality-of-life win); **E1, E2** in parallel with F3/F4; the rest after.
+
+## 3. Ideas explicitly parked
+
+- **SealKV / `--kv-grow`** (seppia internals): kernel-level, not portable to llama.cpp.
+- **Cascade of drafters** (`DFlash2`, `DSpark`, `LiLiCorr`): worth a measurement pass on our
+  files with upstream `--spec-type` (cheap, no integration), but not a feature.
+- **Unsloth Studio's engine matrix**: reference only (AGPL, full stack).
+- **BasinKV sparse KV**: needs a patched llama.cpp fork; our bottleneck is weights, not KV.
+
+## 4. Cleanup state after the Strata episode
+
+- Strata removed from the app; cache on `G:` deleted (33.9 GB); two forgotten bundles deleted.
+- Project dir 15.05 → 9.44 GB. Remaining bulk is the engine binaries (7.2 GB) — all
+  re-downloadable from the launcher.

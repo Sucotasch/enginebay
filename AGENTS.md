@@ -263,6 +263,18 @@ wrong conclusions in one week (Inkling "16.5 vs 23", prefill "12.7 vs 27.8", v0.
 
 ## Adding a new engine / model
 
+- **Rule 0 (user, 2026-12-13): an engine must run a standard GGUF in place.** The user downloads
+  any GGUF from Hugging Face and points the launcher at it - no conversion, no allow-list of
+  releases. An engine that needs its own format (a re-cut trunk, a pack, a blob store) or that
+  only knows two or three specific models **does not enter the launcher**: it is better used
+  standalone. Allowed without breaking the rule: sidecar GGUFs from the same repo (`mmproj`,
+  `mtp-*`/`dflash-*` drafters, a separate PLE table) and caches (prompt/KV/moe cache) - these do
+  not change the model file. Forbidden: a required derived copy of the model.
+  - **Strata fails Rule 0** (trunk view + pack + separate PLE shard = 33.9 GB of derived files
+    for a 36.1 GB model) and was removed; measured 23.87-24.18 t/s at 64K against llama.cpp's
+    38.65 on the same file - see `REVIEW.md` §19.
+  - Integration targets that pass: **seppia** (GGUF-native, Windows sm_89 build) and
+    **atomic-engine** (drop-in `llama-server`).
 - **EngineBay is a multi-engine shell, not a llama.cpp launcher.** "Not llama.cpp-shaped" is
   not a disqualifier: a candidate qualifies on (a) Windows availability (shipped binaries or
   buildable with our MSVC+CUDA toolchain), (b) a capability the current engines lack, (c) still

@@ -970,3 +970,292 @@ a 24 GB+ card, where it could hold 256K+ natively.
    approximate, but it is the only candidate that fixes the Windows residency accounting we
    measured, and it targets our card by name.
 3. BasinKV only with a 24 GB+ card.
+
+## 15. Unsloth Studio/Desktop - a 83k-star product that picked Strata for Qwen4 (2026-12-13)
+
+`unslothai/unsloth` is no longer only a fine-tuning library: the repo description is now
+"Local UI to run and train LLMs and diffusion models", 83.7k stars, AGPL-3.0, beta releases
+almost daily (`v0.1.934-beta`, 2026-12-12), Windows/macOS/Linux installers. It is worth
+reading for one reason: **it shows which engines a serious team bundles, and for what.**
+
+Their engine model (`studio/INFERENCE_ENGINES.md` + `studio/backend/core/inference/`):
+
+| Engine | Role |
+|---|---|
+| built-in backend (llama.cpp family) | the default for GGUF and most models |
+| **Strata** (`engine_strata.py`, `strata_server.py`, `strata_native_server.py`) | **installed as a managed engine specifically for Qwen4** |
+| vLLM / SGLang | optional, opt-in, **Linux x86_64 only**, compute 8.0+, driver 580+ |
+| MLX | Apple Silicon |
+| TabbyAPI, Maya | extra adapters |
+| diffusion (sd.cpp) | image/video |
+
+How the Strata integration works, from `engine_strata.py`:
+
+- installs from `https://github.com/Niko1221/Strata/releases/download`, driven by Strata's
+  signed `strata-feed.json`, and pins the installer of `Strata.version`;
+- runs `strata.py ... --context <ctx> --port <port> --gpu <ids> --access local`, with
+  `STRATA_DATA_DIR / STRATA_BIN_DIR / XDG_*` relocated and, on Windows, `APPDATA` redirected
+  (exactly the env containment our own launcher needed);
+- pins the Qwen4 inputs by size and SHA-256: `UD-Q4_K_XL` (24.72 GB), `UD-IQ4_XS` (20.52 GB),
+  `UD-IQ3_XXS` (17.21 GB), a separate **PLE table shard** (`...-00002-of-00002.gguf`, 11.52 GB)
+  and `mmproj-BF16.gguf` (902 MB);
+- only the official `unsloth/Qwen4-35B-A3B-GGUF` selection may resolve through Strata's catalog
+  (`qwen4_catalog_build`), and Strata then prepares its own `models/packs/mtp` data;
+- the Strata adapter has **zero Inkling references** - it exists for the qwen4 family.
+
+What this changes for us:
+
+1. **It validates the engine-entry idea we removed.** A product at this scale ships Strata
+   behind an installer with env containment, i.e. the `strata_install.py` + prepare-in-thread
+   plan we drafted in November. Our reason to drop it (25.94 vs 35.12 t/s on the same dense
+   file at 64K, plus its own repacks) still holds for **dense 27B**, where llama.cpp is fine.
+2. **For Qwen4 the calculus is different.** There, llama.cpp is the rough path (MTP, prefill
+   crashes, PLE-on-CPU quirks) and a large team chose Strata as the engine to ship. Our Qwen4
+   numbers are llama.cpp numbers; a Strata 0.2.30 + `UD-IQ4_XS` comparison is the missing
+   data point before we claim our 42 t/s / 192K recipe is the best available.
+3. Its Qwen4 recipe also confirms the PLE-as-separate-shard layout we found in llama.cpp's
+   `--shard` docs.
+
+Not adopted as an app (AGPL, another full stack), but its engine matrix and pinned file set are
+the most useful reference we have for how to package Qwen4 on consumer hardware.
+
+## 16. Idea harvest, 2026-12-13 (not just Qwen4)
+
+Four projects read for mechanisms rather than for adoption. Lineage first:
+`sfumato-ai/seppia` is the real upstream (564 stars, pushed daily); `empatraai/seppia` and
+`devxplay-forks/seppia` are forks. The devxplay fork is **4 commits ahead and 44 behind**,
+and those four commits are exactly our toolchain: "improve MSVC 19.44 and CUDA 13.5
+compatibility", Qwen4 configuration tiers, suffix/AIMD threshold tweaks.
+`ChrisColeTech/giga-strata` is **not** the Strata engine (0 references to Niko1221; "strata"
+there is the geological metaphor for memory tiers) - it is a Qt6 desktop app bundling
+llama-server. `magnitude` has doubled since our last look (9.5k -> 18.7k stars).
+
+### 1. Fit planner before load (giga-strata) - highest value for EngineBay
+
+giga-strata reads the GGUF header, splits the model across GPU / RAM / SSD and **budgets KV,
+compute buffers, MTP drafts and vision projectors before anything loads**, then **re-plans
+live** when the user changes context or GPUs. We do this by hand, per preset, from measured
+records. A planner panel in our launcher would show, for the selected file and context:
+dense + experts (with `--n-cpu-moe`/`-ot` choices) + KV (`q4_0`/`q8_0`/f16 at this ctx) +
+buffers -> predicted VRAM, predicted overflow, predicted t/s from `vram_records.json`, and a
+red line at our measured 600 MB headroom. That turns the "VRAM edge law" from documentation
+into UI. It is pure Python + an existing GGUF parser, no engine work.
+
+### 2. Agent-prefix warmup/parking (seppia)
+
+`seppia warmup --preset opencode --kv-disk auto` pre-warms the agent's system+tools prefix and
+parks it on NVMe: **0.97 s -> 0.40 s first-token latency**. We have `--cache-ram` (8 GB prompt
+cache) but nothing that pre-builds the standard prefix at startup or persists it. A launcher-side
+"warm the preset" button that sends the standard system+tools prompt once after launch (and
+optionally saves the slot) is a few dozen lines and helps every new conversation.
+
+### 3. Drafter ranking we have not tried (magnitude + llama.cpp)
+
+magnitude's own doc ranks speculative methods by decode speed:
+**None -> MTP -> DFlash -> DSpark -> DFlash2 -> LiLiCorr** (fastest), with the caveat that it
+depends on the model and acceptance. Our `llama-server` (b13045) already advertises
+`draft-lilicorr` and `draft-dspark` among `--spec-type` values; we only tested MTP (a loss) and
+DFlash (VRAM-hungry on that file). One afternoon of tests over `draft-lilicorr`/`draft-dspark`
+on Qwen4 and on the dense 27B is the cheapest unexplored speed left.
+
+### 4. Adaptive per-expert residency with routing priors (seppia, magnitude, SmallTide)
+
+All three replaced "offload N expert layers" with a per-expert cache driven by recorded routing:
+seppia has an on-device per-expert LRU (`src/kernels/moe/cache.cu`), magnitude has an experts
+watcher (`residency.rs`, `horizon.rs`, `overflow.rs`, `resize.rs`, `prefetch.rs`), SmallTide
+keeps routing priors per model. Our `--moe-cache-mib` is a plain LRU without routing knowledge.
+A wrapper cannot fix that inside llama.cpp, but recording routing from one session and reordering
+the cache warm-up is a reachable experiment; a proper fix belongs upstream (`docs/moe-cache.md`
++ `scripts/moe-cache-tune.py` exist, and #29887 is the cache PR).
+
+### 5. `doctor` with sidecar awareness (seppia)
+
+`seppia doctor <model>` reports GPU, DFlash2/vision sidecars, KV disk cache and local agent
+histories in one shot. Our `engine_diag` covers GPU/DLL/GGUF, and we have preflights per engine;
+a single `doctor` that also lists expected sidecars (MTP/draft/vision) and their presence would
+replace three ad-hoc checks we keep repeating.
+
+### 6. Suffix drafting corpus from local agent history (seppia)
+
+`seppia suffix-build --from opencode --from claude --since 90d` builds a scrubbed drafting
+corpus from the user's own agent transcripts. llama.cpp ships ngram drafters
+(`ngram-simple`, `ngram-map-k`, `ngram-map-k4v`) that could consume such a corpus for agent
+workloads. Speculative, unexplored, but cheap to try on our MoE presets.
+
+### What is not usable
+
+- **SealKV** (2-bit trellis KV) and `--kv-grow` elastic VMM are kernel-level: they live in
+  seppia's own engine, not in llama.cpp.
+- **giga-strata's bundled server on Windows is built for RTX 50 only** (RTX 30/40/50 on Linux),
+  so it cannot serve our sm_89 card - the app is an idea source, not a tool.
+- **Unsloth Studio** is AGPL-3.0 and a full stack; only its engine matrix (section 15) is useful.
+
+## 17. A field report we can calibrate against: Habr on seppia + Qwen4 (2026-12-13)
+
+Article: https://habr.com/ru/articles/1117168/ (Russian; Ilya / ArtGeneration.me). An RTX 4090
+24 GB, Windows, Qwen4-35B-A3B served by seppia and wired into Claude Code through the
+Anthropic-compatible endpoint. Its value is that the author measured on a consumer card and
+published the numbers the vendor did not.
+
+What he found:
+
+- **The vendor's README numbers do not reproduce**: seppia's own Windows build gave **421 tok/s**
+  on a code prompt where the README claims up to 854. Our own rule P4 in `IDEAS.md` exactly.
+- **A community fork is faster**: `timoncool/seppia` (22 stars, releases with a **606 MB
+  Windows zip** and a Linux tarball) gives **514 tok/s** on IQ4 and up to **+40%** on prose
+  explanation. The fork is 21 commits ahead of upstream, including:
+  int8 dp4a fast paths for IQ2/IQ3 MoE experts in up/down kernels and IQ formats on the int8
+  tensor-core prefill GEMM; `qwen4: prefill chunk cap 8192, selection scratch 192 MiB`;
+  int8 fast path for IQ1_M; **mask stop tokens while a think block is open** (his "empty diff"
+  bug - reasoning truncated mid-word produced five no-op runs); Anthropic `output_config.effort`
+  passed through as `reasoning_effort`; and **`--lora PATH[:SCALE]` for llama.cpp GGUF adapters**.
+  (The Windows build only compiles after porting the devxplay fork's MSVC 19.44/CUDA 13.5 fixes.)
+- **3-bit Qwen4 beat 4-bit**: after teaching seppia the IQ3 formats and porting fast kernels
+  from llama.cpp, IQ3_XXS ran at **585 tok/s on code (647 on TypeScript)** versus 514 for IQ4,
+  in **16.8 GB instead of 22 GB**. HumanEval: both ~150/164, a 1-3 task difference he calls
+  noise. Cost: thinking mode is about a third slower.
+- LoRA adapters work on both quants once the fork adds `--lora`.
+- Two real Rust tasks were accepted on the same terms as Sonnet/Opus: builds, green tests,
+  clean linter; wall-clock sometimes 2x faster, sometimes 1.5x slower.
+
+Why it matters, and why it does not overturn our rules:
+
+1. **It validates the direction** in `IDEAS.md`: a purpose-built engine for this architecture
+   runs an order of magnitude faster than our llama.cpp path (421-514 vs our 42 t/s at 64K).
+   The gap is not our tuning; it is the engine class.
+2. **It does not validate 3-bit for us.** 16.8 GB of VRAM is *above* our card's 16.06 GB, so
+   that recipe cannot run here without spilling, and our policy stays "never below Q4". It is,
+   however, the strongest evidence we have that on qwen4exp specifically the 3-bit penalty is
+   small - worth remembering if a 16 GB-capable 3-bit path with PLE packed differently appears.
+3. **The fork is the practical Windows artifact**: prebuilt Windows zip, IQ3/IQ2 kernels, LoRA,
+   think-block stop masking. If we test seppia, we test `timoncool`'s build, not upstream's,
+   and we pin the commit - it is 88 commits behind upstream, so it will rot.
+4. **Two transferable bug classes** for our own presets: masked stop tokens during reasoning
+   (truncated "empty" answers) and the Anthropic `effort` -> `reasoning_effort` mapping.
+
+Net: seppia stays the top experiment in `IDEAS.md` section F, now with a concrete Windows
+build and a realistic speed expectation on our card (roughly a third of a 4090, and without
+the 24 GB residency comfort).
+
+## 18. Five launchers reviewed - and what a mature one does that we do not (2026-12-13)
+
+All five solve our problem (a GUI over llama-server) with different levels of ambition.
+
+| Project | Stars | Stack | One-line verdict |
+|---|---:|---|---|
+| **ggml-org/Llama-Windows** (official) | 654 | C#/WinUI 3 | Windows tray app; the reference for "memory-bounded multi-model serving" |
+| **dadwritestech/LlamaForge** | 134 | Python, MIT | dashboard over llama.cpp's **router API**; deliberately does not pin ctx/ngl/split and lets `--fit` size them |
+| **pytraveler/Corrallama** | 88 | C#, MIT | profiles, build updates, HF downloads, **benchmarks and automatic parameter tuning** |
+| **Quartermaster-Labs/Quartermaster** | 38 | Go, MIT | the closest sibling to EngineBay: computes per-model flags from the GGUF, plans the load, hot-swaps behind one OpenAI+Anthropic API, **uses Strata for MoE bigger than VRAM** |
+| **SolaryKryptic/llama-launcher** | 18 | Python | stale (Oct 15) but has a **Bayesian (Optuna TPE) auto-optimiser** with PPL gating |
+
+### The ideas worth taking
+
+1. **Per-architecture KV math, not one formula** (Quartermaster). Cache cost is priced per
+   architecture: Gemma's sliding window, the recurrent/hybrid layers of Qwen3.5/3.6, LFM2,
+   GQA layouts, full-attention intervals. We currently use measured numbers per preset, which is
+   accurate for those presets and useless for a new model.
+2. **`--n-cpu-moe` derived from the model's own expert byte fraction** (Quartermaster), instead
+   of guessing a layer count. Our ladders took an evening per model; this would start from a
+   computed value and let us verify, not hunt.
+3. **Compute buffer and vision tower in the budget** (Quartermaster). "The compute buffer is the
+   one large-vocab models silently spill on", and the vision tower is charged at the largest image
+   it can be handed. Our guard estimates file size + a fixed buffer - that is the gap where our
+   600 MB rule comes from.
+4. **Every computed value editable, command line two-way synced, unmodelled flags preserved
+   verbatim** (Quartermaster). That is the honest version of a flag UI: the fields are a view over
+   the argv, not a replacement.
+5. **Context picker with a memory estimate per option, remembered per model** (official
+   Llama-Windows). The cheapest useful version of the fit planner: each ctx option shows what it
+   will cost before you pick it.
+6. **Memory-bounded multi-model serving: keep models loaded while they fit, 1 GiB safety margin,
+   LRU eviction** (official Llama-Windows). Our launcher is one-model-at-a-time with ports; this is
+   the scheduler we sketched in AGENTS.md ("admission vs shed ceilings must differ") and they ship
+   it with a 1 GiB margin.
+7. **Live VRAM from the platform (D3DKMT + PDH on Windows, for NVIDIA/AMD/Intel), never from a
+   vendor tool** (Quartermaster). `engine_diag.vram` already uses PDH+DXGI; D3DKMT would add AMD.
+8. **Bayesian auto-optimiser with PPL validation** (llama-launcher). Optuna TPE over threads,
+   batches, fit, KV types, draft settings; trials that change cache type are gated by
+   `llama-perplexity` against a baseline, and failures return finite penalties. This is our manual
+   ladder plus a quality gate, automated - and it is the single biggest time saver on this list.
+9. **Router keyed even on localhost, dashboard on 127.0.0.1 only** (LlamaForge). A localhost-only
+   server is still reachable from a web page; ours would benefit from a key.
+10. **Models in the Hugging Face cache, shared with llama.cpp** (Llama-Windows). Our library scans
+    our own folders; also recognising the HF cache would find models the user already has.
+
+### The Strata signal is now three independent products
+
+Quartermaster ships Strata as a built-in backend for "MoE models bigger than your GPU", with
+**Strata's own scheduling switched off** so the launcher owns the card, and **speed shortcuts that
+change the answer disabled**. Its Qwen4 defaults are measured, not guessed: **256K context on a
+24 GB card at about 100-130 tok/s**. Together with Unsloth (Studio) that is two production-grade
+apps choosing Strata exactly where our pain is - not for dense models, where llama.cpp is fine.
+
+That reframes our earlier removal: dropping Strata was right for the dense 27B, but for
+Qwen4-class MoE on a 16 GB card the evidence now says llama.cpp is the fallback and Strata is what
+people ship. A 24 GB figure of 100-130 tok/s at 256K suggests our 16 GB could see roughly 60-100
+tok/s at 96-128K - three times our current 34.6 at 192K.
+
+### What we do better (keep it)
+
+- Measured, versioned presets with the reason written in the description, and a gate that enforces
+  it (`test_preset_desc`).
+- Long-context retrieval gates (needle 3/3) and a QA pack, not just speed.
+- Documented failure modes with issue numbers (#33871, #33908, #33673) and the headroom law.
+
+## 19. Strata: rejected on the project rule, not on speed (2026-12-13)
+
+The project rule is explicit: an engine must run the GGUF **where it lies**, as it is. Strata does
+not, and cannot by design - its engine reads a *pack* (`dense.bin` + `index.txt` with absolute
+expert offsets) plus a trunk-view GGUF in its own layout (`block_count` 40, merged tensors split
+apart) and the PLE table as its own shard. Even for its own four pinned Unsloth builds it stores a
+`trunk_view` of 24.1 GB next to a 24.7 GB source file (its catalog says so).
+
+So working around its converter meant writing a **second copy of the model in its format**:
+
+| What we built for a 36.1 GB file | Size |
+|---|---:|
+| `trunk.gguf` (its layout, 40 blocks) | 20.0 GB |
+| `ple.gguf` (the table, re-written as its own shard) | 13.1 GB |
+| `pack/` (dense.bin, index, tokenizer) | 0.8 GB |
+| **total** | **33.9 GB** |
+
+That is the rule violation, and it is also the answer to "why is the cache as big as the model":
+the engine does not consume a llama.cpp GGUF, it re-cuts one.
+
+Measured while it was running (so the record is honest about both sides):
+
+- load from the **SSD**: `loaded 18.16 GiB at 2.96 GiB/s`, ready in 29 s - versus **0.09 GiB/s**
+  when the same files sat on the HDD, a 33x difference that confirms the storage rule;
+- decode at 64K, `--kv q4_0`, expert cache 1200 -> 4000 slots: **23.87 / 24.18 t/s**, cache size
+  changing nothing (the CPU pool is the limit: the engine prints `CPU expert kernels: AVX-2`, and
+  this Haswell CPU has no AVX-512);
+- our tuned llama.cpp on the same file and context: **38.65 t/s** at 64K, **40.17 t/s** at 128K.
+
+Caveats that keep this from being a verdict on Strata's speed in general: we ran it **without a
+drafter** (its published numbers rely on MTP/DFlash2), without its autotune (cache size vs
+context, prefill chunk, prompt CPU share, PCIe fraction), and on a CPU that puts it on its slow
+expert kernel path. For a model whose experts genuinely exceed VRAM (Q6 at 53 GB, or 125B-class
+MoE) its adaptive residency may well beat llama.cpp's static `--n-cpu-moe` split. That question
+stays open - but it cannot be answered inside this project while the engine needs its own copy
+of every model.
+
+**Decision: Strata is out of EngineBay.** The converter, the `iq_pack` patch and the protocol
+benchmark were used to obtain the numbers above and then deleted together with the engine bundle;
+the pipeline and its pitfalls are recorded here, which is what matters if the engine ever grows a
+native path for arbitrary GGUFs.
+
+### Cleanup, same session
+
+| Removed | Size |
+|---|---:|
+| Strata cache on the SSD (`G:\strata-cache`) | 33.9 GB |
+| Two forgotten Strata bundles in `scripts/_research_repos` (`_strata30`, `_strata`) | 2.26 GB |
+| Unused llama.cpp builds (b9873, b10894, b11541) and beellama `preview-v0.5.0` | 3.16 GB |
+| beellama `build/` (compile artifacts) and `models/` (vocab test files) | 0.83 GB |
+| Empty temp dirs (`tmpdhv_ldku`, `tmpxntgzzj`) and an empty `strata/` | ~0 |
+
+Project directory: **15.05 GB -> 9.69 GB**. What remains is the engine binaries themselves
+(llama.cpp x4, beellama x3, ik_llama x1 = 7.2 GB), the venv (0.24), the research notes (0.9) and
+a `vllm_research` clone (0.26). This is a multi-engine launcher: the builds are the bulk, and each
+one is re-downloadable from the GUI.

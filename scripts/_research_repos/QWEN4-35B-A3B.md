@@ -270,3 +270,372 @@ So:
   depth >= 2 on CUDA). Only then decide whether the MTP path belongs in the preset.
 - Variants for third-party engines (seppia's `UD-IQ4_XS`, SmallTide's `NVFP4` checkpoint) are
   built from pre-update revisions; do not download them until the ecosystem re-converts.
+
+## 11. Q6 on our 16 GB card: what the numbers say (2026-12-13, estimate)
+
+**The file layout is the key discovery.** In `unsloth/Qwen4-35B-A3B-GGUF` every variant is a
+two-shard set where **the second shard is the engram (PLE) table**, quantised separately:
+
+| Variant | backbone | second shard = engram | total |
+|---|---:|---:|---:|
+| UD-Q4_K_M | 23.66 GB | **IQ4_NL 11.52 GB** | 35.18 GB |
+| UD-Q4_K_XL | 24.72 GB | IQ4_NL 11.52 GB | 36.24 GB |
+| UD-Q5_K_XL | 27.84 GB | Q5_1 15.36 GB | 43.20 GB |
+| UD-Q6_K | 29.19 GB | Q8_0 21.76 GB | 50.95 GB |
+| UD-Q6_K_XL | 30.45 GB | Q8_0 21.76 GB | 52.21 GB |
+
+`llama.cpp/docs/models.md` says a shard that holds only `per_layer_token_embd.weight`
+**replaces** the model's PLE table. So the table and the backbone can be mixed: a Q6 backbone
+with the 11.52 GB IQ4_NL table costs **41.97 GB** on disk instead of 52.21, and a quality-first
+mix with Q5_1 costs 45.75 GB.
+
+### Budget at 64K (16 GB card, PLE on CPU)
+
+- backbone 30.45 GB = ~2 GB dense/attention + **~28.5 GB of experts**;
+- PLE 11.52 GB -> RAM (`-ot per_layer_token_embd=CPU`, or `--shard`), 0 GB VRAM;
+- KV at 64K with Q8_0 ~0.7-1.3 GB, compute buffers ~1.5 GB;
+- leaves ~12 GB of VRAM for experts = **42-44 % resident, ~57 % on the CPU**.
+
+### Estimated speed, from our own ladder
+
+Our Q4 file (22.0 GB backbone) at 64K: 39 % CPU experts = 42.05 t/s; 54 % = 33.61; 59 % = 29.23.
+At ~57 % the Q4 equivalent is ~30-31 t/s, and the Q6 backbone carries **1.38x** the bytes
+(30.45 / 22.0), so:
+
+| Context | llama.cpp-class estimate | Strata, if its hot-expert cache is 20-40 % better |
+|---:|---|---|
+| 64K | **~22 t/s** | ~25-30 t/s |
+| 128K | ~19-20 t/s | ~22-26 t/s |
+| 192K | ~16-18 t/s | ~18-24 t/s |
+
+### Why the published numbers are not a guide
+
+- Quartermaster's **100-130 t/s at 256K** is a **24 GB** card where the Q4 experts fit entirely;
+  it is an all-resident number, not a streaming one.
+- The Habr author's **585-647 t/s** is a 4090 with an IQ3 file at 16.8 GB and DFlash2 - i.e. both
+  *above* our VRAM ceiling and *below* our quant floor.
+- Neither says anything about Q6 with 57 % of experts in RAM on 16 GB.
+
+### Verdict
+
+**Yes, Q6 is reachable at 64K, at roughly half our current Q4 speed (~22 t/s, maybe 25-30 with
+Strata).** It stops being comfortable past ~128K. The cost is 42-46 GB of new download plus the
+quality question of a mixed table: a Q6 backbone with an IQ4_NL PLE improves the backbone and
+*worsens* the table relative to our current file (Q5_0, 14.08 GB), so a quality-first build should
+use Q5_1 (15.36) at least.
+
+**Order of work that does not waste a download:** test Strata first on `UD-IQ4_XS`
+(20.52 + 11.52 GB, the third file in its pinned catalog) with `--vram-budget 16gb` at 64K.
+If Strata delivers ~60 t/s there, a Q6 build at ~35-40 t/s is realistic and the 42 GB is worth it.
+If Strata delivers ~35-40 t/s, Q6 lands at ~22-25 and only makes sense if quality outweighs speed.
+
+## 12. Can Strata eat the file we already have? (source-read 2026-12-13)
+
+Short answer: **not from the catalog, but probably through the local import path** - and the
+"it needs its own `.strata` format" assumption is wrong.
+
+What `terminal/strata_control/qwen4_family.py` actually defines:
+
+- **Two sources**: `.strata` v1.2 tiers (Compact / Balanced / Ultra, Strata's own quantization)
+  *and* **GGUF builds**. On CUDA a GGUF build runs the `q4_lite` shape engine (`strata` program),
+  so a plain GGUF is a first-class input - no `.strata` conversion is needed for that route.
+- **The catalog, however, is a pinned list**: `GGUF_BUILDS` holds six Unsloth builds and four
+  GSQ-RCO builds, `GGUF_BUILD = "UD-Q4_K_XL"` is the default, and every file is checked by
+  **size + SHA-256** (`FILES` / `FILES_V2` pins). `GGUF_REPO = "unsloth/Qwen4-35B-A3B-GGUF"`.
+  Our `lmstudio-community` single-file `Q4_K_M` (36.08 GB, PLE inline as Q5_0) is **not** in that
+  list, and its layout differs from the pinned ones: they are two shards where shard 2 is the
+  engram table.
+- **Local import exists**: Unsloth's adapter calls `strata.py models import --plan -- <path>`
+  for a local file, and `terminal/tools/qwen4_split_gguf.py` is the documented converter for a
+  llama.cpp-layout file: it cuts `block_count` 41 -> 40 (dropping the in-file MTP block), splits
+  the merged tensors (`attn_qkv_gate`, `ssm_beta_alpha`, `hc_*_down_inject`) apart, produces a
+  normal single-shard "trunk40" GGUF for `--native`, and leaves the PLE table out of the trunk so
+  the engine reads it from the original file via `--ple-gguf`.
+
+Why our file may pass that import:
+
+1. it is **llama.cpp layout** exactly like the published Unsloth file (41 blocks, merged tensors),
+   which is the input the splitter documents;
+2. the PLE difference is only *where* the table lives - Unsloth puts it in shard 2, we have it
+   inline (14.08 GB, Q5_0). The splitter excludes `per_layer_token_embd.weight` from the trunk and
+   points `--ple-gguf` at the original file, which contains it either way.
+
+The risk: the engine is the `q4_lite` geometry and our quant mix (Q4_K backbone, Q5_0 table) is
+not one of the tested builds, so the import may refuse on tensor types or on the table's shape.
+
+### Practical order
+
+1. **Free tests first, on the file we own**: install llama.cpp b13171 and check `-ub 1024`,
+   `draft-lilicorr`, `draft-dspark`, and the new-revision MTP sidecars (240 MB / 2 GB).
+2. **Then Strata, without a 32 GB download**: their Windows `setup.exe` (v0.2.30), then
+   `strata.py models import --plan -- "G:\...\Qwen4-35B-A3B-Q4_K_M.gguf"`; if the plan is
+   accepted, run the splitter and serve with `--native trunk40.gguf --ple-gguf <original>`.
+3. **Only if the import refuses**: download the smallest pinned build, `UD-IQ4_XS`
+   (20.52 + 11.52 = 32.04 GB), which still meets our >= Q4 floor.
+
+## 13. Strata's own catalog: what is legal at 16 GiB, and what it says about Q6 quality
+
+Read from `terminal/strata_control/qwen4_family.py` (`GGUF_QUANTS`), 2026-12-13. Each pinned
+build carries a **minimum VRAM** and two quality figures (top-1 agreement with the exact model
+and KL divergence):
+
+| Build | min VRAM | top-1 | KL | on our 16 GiB? |
+|---|---:|---:|---:|---|
+| **UD-IQ4_XS** | **16.0 GiB** | 0.9705 | 0.0207 | **yes - the only one** |
+| UD-Q4_K_XL (default) | 22.0 GiB | 0.9769 | 0.0153 | no |
+| UD-Q5_K_XL | 31.0 GiB | 0.9792 | 0.0128 | no |
+| UD-Q6_K_XL | **60.0 GiB** | 0.9783 | 0.0122 | no |
+| GSQ-RCO-IQ3_XXS | 16.0 GiB | - | - | yes (3-bit, below our floor) |
+| GSQ-RCO-IQ2_S | 14.0 GiB | - | - | 2-bit, below our floor |
+
+Three conclusions:
+
+1. **Q6 is not "slow on 16 GB", it is out of spec.** Strata asks 60 GiB for `UD-Q6_K_XL`; the
+   only build it offers at 16 GiB is `UD-IQ4_XS`. So the Q6 question is answered by the engine's
+   own table, not by our extrapolation: at 16 GB there is no supported Q6 route in Strata.
+2. **The "huge quality difference" premise is not supported by the only numbers we have.**
+   Q4_K_XL and Q6_K_XL sit at top-1 0.9769 vs 0.9783 (**0.15 pp**) and KL 0.0153 vs 0.0122
+   (-20% divergence). Q5_K_XL even scores the highest top-1 (0.9792) - inside the noise of such a
+   metric. Top-1 agreement is a blunt instrument (it measures next-token agreement, not task
+   accuracy), but it is the same instrument the engine's authors used to rank their builds.
+3. **`UD-IQ4_XS` is the sanctioned 16 GiB build** - 4-bit, meets our floor, 32.04 GB download
+   (20.52 backbone + 11.52 engram). Its top-1 (0.9705) is 0.6 pp below Q4_K_XL.
+
+Practical consequence for the earlier plan: for a Strata smoke test on this card the honest
+input is **UD-IQ4_XS**, either downloaded or produced by importing our own file through
+`qwen4_split_gguf.py` (section 12) if the import accepts it.
+
+## 14. Correction: `vram_min_gib` is a "fits fully" hint, not a gate (2026-12-13)
+
+Section 13 read Strata's catalog numbers as hard minimums and concluded that Q6 was "out of
+spec" on 16 GB. **That was wrong.** The engine's own code says the opposite:
+
+- `qwen4_fit.gguf_vram_min_gib()` docstring: *"The card that holds the trunk of a quant (a hint:
+  **below it the rest streams from RAM**)."*
+- `qwen4_family.py`: *"OWNER RULING (2026-12-04): the app **never blocks anyone** from
+  downloading or running anything; a model bigger than the machine **streams from SSD, RAM, CPU
+  and GPU** ... So there is **NO 'too big' state any more**: the table above is only a HINT for
+  the warning text."*
+- Mode words the app itself uses: `resident`, `hybrid` (part of the experts in RAM), `drive`
+  (VRAM + RAM + SSD), with `COMPACT_COMFORT_GIB = 11.5`.
+- So `UD-Q6_K_XL` at `vram_min_gib` 48.0 means "fits fully from 48 GiB up"; on 16 GB it runs in
+  `hybrid`/`drive` mode. The hint on `UD-IQ3_XXS` ("the smallest, for 12 to 16 GB cards") with
+  `vram_min_gib` 16.0 makes the same point: 16 GiB is where it stops *streaming*.
+
+### What the community actually runs
+
+| Source | Hardware | What | Result |
+|---|---|---|---|
+| note.com (Criet, 2026-10-04) | **RTX 4070 Ti SUPER 16 GB + 64 GB RAM, Windows 11** | Qwen3.8-Flash-Next **IQ3_XXS, 76 GB file**, 64K, 8-bit KV, Strata | ~16 GB VRAM used, **60-70 tok/s during generation**, a 2,410-token answer averaged **45.3 tok/s**; interactive "START-HERE.bat", pack creation, optional 5-10 min auto-tuning of PCIe/CPU/MTP ratios |
+| r/LocalLLaMA (2026-12-09, 89 pts) | GTX 1080 Ti **11 GB** (ported sm_61 build) | Qwen4-35B-A3B **IQ4_XS, 256K context** | **~82 tok/s** |
+| r/LocalLLaMA (2026-12-10, 31 pts) | RTX 3060 **12 GB** + 3070 | Qwen4-35B-A3B, Strata | **90+ decode tok/s** |
+| r/LocalLLaMA (2026-12-07) | RTX 3060 **12 GB** | Qwen4, same file class | 37 tok/s stock, 50 tuned llama.cpp, **73 on Strata** |
+
+That is direct evidence that Strata is not a 24 GB-only engine and that Q6 (1.38x the Q4
+backbone bytes) on our card is a streaming case the engine is designed for - expected tens of
+tok/s, not the ~22 my llama.cpp extrapolation suggested.
+
+### Two warnings from the same threads
+
+1. **MTP in Strata can be lossy for structured output.** A user reports that with MTP drafting
+   the model fails to emit strings like `0.0.0` (periods) and breaks IPs/tool calls; disabling
+   MTP fixes it. Any Strata test must run with MTP off first.
+2. **Independent quality test: six ways to run Qwen4 overlap on quality.** r/LocalLLaMA's v2
+   comparison (96 GB RTX PRO 6000: Basalt NVFP4, BF16, FP8, **Strata Balanced**, GSQ-RCO
+   IQ3_XXS on llama.cpp, **UD-IQ4_XS on llama.cpp**) found all six inside run-to-run noise
+   (same model twice: tool use +-3, CAPTCHA +-9, needles +-6), with only FP8's 133 needles vs
+   Basalt's 124 and Basalt's 68 vs Strata's 58 CAPTCHAs outside it. Speeds: Basalt 576,
+   GSQ IQ3_XXS 300, **Strata Balanced 273**, **UD-IQ4_XS 274**, FP8 vLLM 256, BF16 241 tok/s.
+   The new MTP head gave +2.7 % (BF16), +5.0 % (FP8), **+6.4 % (unsloth GGUF)** at 2 drafts -
+   "only the MTP head changed, the main weights are byte for byte the same".
+
+So the "huge Q4 vs Q6" premise has no support in the only independent multi-engine comparison we
+have, and the Strata catalog's own top-1/KL numbers (0.9769/0.0153 vs 0.9783/0.0122) agree.
+
+### And a free win we skipped
+
+The same week's r/LocalLLaMA thread "You don't need Strata to 2x gen speed with qwen4 on 16 GB"
+reports **30-35 tok/s at defaults -> 60-70 tok/s and 1000-1300 t/s prefill at 128K** on a 16 GB
+RX 9070 XT with `UD-Q4_K_S`, by changing only:
+
+```
+--cache-type-k q8_0 --cache-type-v q8_0 --flash-attn on
+--n-gpu-layers 999
+--n-cpu-moe N          (his box: 32, one layer ~0.45 GB)
+--moe-cache-mib 1500   (1800 crashed at a full 128K prompt)
+--batch-size 2048 --ubatch-size 1024
+--spec-type draft-mtp
+--load-mode none
+```
+
+Our preset differs in three of those: `-ub 512` (not 1024), no `--moe-cache-mib` alongside
+`--n-cpu-moe`, and no `--spec-type draft-mtp`. Worth one evening before any download.
+
+## 15. The community recipe, measured on our box (2026-12-13, b13171)
+
+r/LocalLLaMA's "you don't need Strata" recipe, applied to **our existing lmstudio Q4_K_M file**
+(PLE on CPU, `--fit off`), on b13171 (commit 88405c1af). One change at a time against our
+shipped preset; prefill is 4,243 tokens and a deep cold prompt a quarter of the window:
+
+| Config | ctx | free VRAM | prefill 4.2K | prefill deep | decode |
+|---|---:|---:|---:|---:|---:|
+| our preset (control: `-ub 512`, ncmoe 20, no cache) | 64K | 2771 MB | 655 | 862 (12.3K) | 38.65 |
+| recipe (`-ub 1024`, ncmoe 22, `--moe-cache-mib 1500`) | 64K | 1979 MB | 902 | 1293 (12.3K) | 39.74 |
+| same, ncmoe 26 (more headroom) | 64K | 3834 MB | 724 | 1020 | 32.48 |
+| **same, 128K** | **128K** | **745 MB** | 891 | **1373 (24.5K)** | **40.17** |
+| same, ncmoe 24, 192K | 192K | 443 MB | 815 | 1283 (36.7K) | 35.78 |
+| same, ncmoe 28, 192K | 192K | 2237 MB | 672 | 1022 | 29.66 |
+| recipe + `draft-mtp` n=2 | 64K | 705 MB | 857 | 1224 | 35.6 (-10%) |
+
+Neck check: needle at **84,698 tokens in the 128K recipe -> 3/3 codes exact**, prefill 1146 t/s
+(73.9 s).
+
+Conclusions:
+
+- **Prefill is the real win: +50 %** (862 -> 1293 t/s at 12.3K depth, 1373 at 24.5K), and it
+  holds at depth instead of sagging.
+- **Decode gains are modest** (+3 % at 64K) and the community's "60-70 tok/s" did not reproduce
+  on CUDA with our file. Part of the difference is the table: **our file is not "all Q4"** - its
+  tensor block is `Q4_K` 16.47 GB + a **`Q5_0` PLE table of 14.08 GB** (20,480,458,752 elements) +
+  `Q6_K` 5.39 GB, while the thread's `UD-Q4_K_S` is a 22.66 GB backbone with the **`IQ4_NL`** table
+  (11.52 GB). Our table is **22 % heavier**, and it is read on every token, so part of the decode
+  gap is simply more bytes moving. The rest is Vulkan vs CUDA, a different backbone, and a
+  different measurement (they quote prefill; we quote medians of 250-token generations).
+- **`-ub 1024` plus `--moe-cache-mib 1500` together are what move the prefill**; more CPU layers
+  (26/28) trade decode away for headroom.
+- **MTP is still a loss (-10 %)** on our 4 December file, consistent with the missing real head.
+- **128K with 745 MB headroom is the best point**: faster than our old 192K preset on both axes
+  (40.17 / 1373 vs 34.59 / 542) and still above our 600 MB rule. 192K at safe headroom costs
+  29.66 t/s, i.e. -16 %.
+
+Shipped: the preset `Qwen4-35B-A3B (MoE)` is now 128K with ncmoe 22, `-ub 1024`,
+`--moe-cache-mib 1500`, and no MTP.
+
+## 16. Strata with OUR file: attempt and verdict (2026-12-13)
+
+Ran the real thing: Strata 0.2.30 bundle (`strata-control-0.1.79` + `strata-q4-lite-0.1.79`
+CUDA 13), unpacked to the workspace, no setup.exe. Goal: serve the file we already own
+(`lmstudio` Q4_K_M, backbone Q4_K/Q6_K + Q5_0 PLE table).
+
+What worked:
+
+1. **The catalog refuses it, the tools do not.** `strata.py models import --plan -- <file>`:
+   *"These files cannot be used as they are: this is not a model size Strata knows."* But
+   `tools/qwen4_split_gguf.py` accepted the same file: **1021 tensors, trunk 40, 320 merged
+   tensors split, MTP block and PLE table left out, 19.97 GB** - i.e. the llama.cpp layout is
+   the expected one after all.
+2. **The pack builds.** `tools/iq_pack.py --compat-bf16` produced `dense.bin` 772 MB,
+   `index.txt` (901 tensors, 252 served natively), **`native_experts.txt`** (the AVX2-capable
+   marker) and left the expert and PLE bytes untouched (`expert and PLE table bytes unchanged`,
+   384 tensors converted, max |err| 0.0152).
+3. **The engine knows our card and tunes for it.** On start:
+   `sm_89 (Ada): 16 exact speed switches on by default` (ADAPT_LAG, ATTN_DAILY, QSA_ROWS,
+   PLE_COMPACT, PLE_COPY_STREAM, PREFILL_CPU_SHARE_MAX, ...), `CPU expert kernels: AVX-2`,
+   memory guard reading our real RAM.
+4. **It probes PCIe instead of assuming: 6.2 GB/s host->device, pcie_frac 0.17 (default 0.55).**
+   Our bus is slower than Strata expects, and the engine adapts its placement to it - the
+   streaming ceiling on this box is set by that number, not by the card.
+
+Where it stops:
+
+- Without `--compat-bf16` the pack is refused: *"blk.0.hc_ffn_down.weight is Q6_K, but the
+  engine requires BF16; use --compat-bf16"* (297 tensors). So the flag is mandatory for our file.
+- With it, and the required `--native SHARD1 --spec N --prefill CHUNK`, the engine loads 772 MB
+  of dense weights and then dies on
+  **`native dense: duplicate tensor blk.0.ffn_down_shexp.weight`** - the shared-expert projection
+  is served both by the compat pack (`dense.bin`) and by the native path (trunk40), because our
+  file carries `ffn_down_shexp` as its own tensor while the Unsloth files carry it merged as
+  `hc_ffn_down_shexp_inject` and only *gain* it during the split.
+- `--native-dense-gguf` (dense from our original file) fails differently:
+  *"blk.0.attn_qkv.weight: this pack holds the tensor only in its GGUF form (run with
+  --native SHARD1)"* - our original file has the merged `attn_qkv_gate`, so it cannot serve the
+  split form the pack expects.
+
+Verdict: **our file is convertible and packable, but not runnable end to end without touching
+Strata's converter.** The blocker is one class of tensor (`*_shexp` shared-expert projections)
+that our quant stores already split. Two honest options:
+
+1. **One-line-class patch**: make `iq_pack` skip tensors that the native path also serves (or
+   make the engine prefer the native copy). Their tool is Python in the bundle, and we already
+   have it extracted; the risk is diverging from a moving upstream.
+2. **Use the pinned file**: `UD-Q4_K_XL` (24.72 + 11.52 = 36.24 GB) or `UD-IQ4_XS` (32.04 GB) -
+   the builds Strata is tested against. This is the zero-risk route and the one Quartermaster and
+   Unsloth ship.
+
+Either way, the expectations are now calibrated: sm_89 switches on, AVX2 expert kernels, and a
+PCIe ceiling of 6.2 GB/s that the engine accounts for itself.
+
+## 17. A generic converter exists now - and the real blocker is Strata's profile tier
+
+Decision taken 2026-12-13: Strata must accept **any** qwen4exp GGUF, not the four Unsloth builds,
+otherwise there is no reason to develop our own converter at all. Two scripts do that:
+
+- **`scripts/strata_prepare.py`** - one command: split the file into Strata's trunk view, build
+  the pack, extract the PLE table into its own shard, print the serve line.
+- **`scripts/strata_iqpack_patch.py`** - patches `iq_pack`'s native predicate to follow the
+  engine's own rule (see below), which is what makes a foreign file pack correctly.
+
+### The rule, read from the engine source instead of guessed
+
+`engine/src/core/native_dense.cpp`, `NativeDense::served_names()`:
+
+```cpp
+for (tensor : gguf.tensors())
+    if (eligible(tensor, include_ple_key)
+        && kernels::native_mmvq_supported(tensor.type)
+        && tensor.shape.size() == 2)
+        out.insert(tensor.name);          // served from the model shard, NOT from dense.bin
+```
+
+`eligible()` = a `blk.` name ending in one of a fixed suffix list (`attn_qkv`, `attn_q/k/v`,
+`attn_output`, `ssm_out`, **`ffn_gate_shexp`, `ffn_up_shexp`, `ffn_down_shexp`**,
+`ffn_gate/up/down`, `hc_attn_fn`, `hc_ffn_fn`, indexer projections, `engram_kv`,
+`nextn.eh_proj`, ...). `iq_pack` instead decides by "quantized and no BF16 requirement", so for
+a file that already carries `ffn_down_shexp` (as ours does, Q6_K, 2-D) the packer stored it in
+`dense.bin` while the engine served it natively -> `duplicate tensor`. Patching the predicate to
+let the engine's rule win removed that error.
+
+### The second discovery: `--ple-gguf` is a shard
+
+`load()` inserts every tensor of every shard into one `seen` set:
+
+```cpp
+if (!seen.insert(tensor.name).second) { err = "native dense: duplicate tensor " + ... }
+```
+
+Unsloth ships the PLE table as its own shard, so `--ple-gguf shard-2.gguf` cannot collide.
+Passing a **single-file** model as `--ple-gguf` duplicates every dense tensor it holds - which is
+exactly what happened. The converter now extracts `per_layer_token_embd.weight` into `ple.gguf`
+(14.1 GB) and serves that.
+
+### State after both fixes
+
+With trunk + pack + PLE shard the engine:
+
+- loads the pack (252 canonical skipped, 250 native projections, 847 MiB),
+- loads the PLE table (113 s in RAM, `--ple-io ram` chosen by residency policy; the
+  `SetProcessWorkingSetSizeEx` lock fails with error 1314 = no SeLockMemoryPrivilege, harmless),
+- loads the Q6_K head, detects `RTX 4070 Ti SUPER, compute capability 8.9`,
+- builds the CPU pool (5 workers on 6 physical cores) and prints **`session is up (engine 0.1.79)`**.
+
+Then it refuses to serve:
+
+> `verify: needs the profile-filled VRAM expert tier (--expert-profile and --expert-cache);
+> with --expert-cache auto, no VRAM was left for it`
+
+That is **not a file-format problem**: Strata's serve expects a `profile.bin` produced by its own
+tuning step (control layer, `strata_tune`), which fills the VRAM expert tier. Passing
+`--expert-cache 1200` explicitly does not replace the profile.
+
+### Load speed in our environment
+
+`loaded 18.16 GiB at 0.09 GiB/s` with the engine's own hint: *"~24x below what this hardware
+streams from a normal launch... started by Task Scheduler or a service, register the task with
+Priority 4 (Normal) and 'Run with highest privileges'"*. Our sandboxed launch is throttled, so
+**any timing measured from this shell is unrepresentative** - a Strata benchmark must run from a
+normal elevated console.
+
+### Disk discipline
+
+Each conversion costs **~34 GB** (trunk 20 + PLE 14 + pack 0.8) and is reproducible with one
+command. The work dir is deleted after every attempt; never keep two.
