@@ -235,6 +235,12 @@ wrong conclusions in one week (Inkling "16.5 vs 23", prefill "12.7 vs 27.8", v0.
   "collapse" run had started seconds after a kill. Before each launch wait until the PID is
   gone AND free VRAM is back to its baseline (≥15 GB on an empty card), then start. This,
   not the engine, is what made a 100×-tested preset look unstable.
+- **A browser caches the previous engine's web UI on the same host:port.** Switching from
+  llama.cpp/beellama to seppia on 8888 and reloading normally keeps the OLD page, whose JS asks
+  llama.cpp-specific endpoints (`GET /props`); seppia answers 404 and the page shows
+  "Server unavailable no route for GET /props". That is a cached page, NOT an engine defect:
+  `Ctrl+Shift+R` (or a private window) loads the engine's real UI. Confirmed 2026-12-13 — after the
+  hard reload seppia's own chat answers normally. Same trap for any two engines that share a port.
 - **A UTF-8 BOM breaks the launcher**: JSON files are read with `read_text(encoding="utf-8")`,
   and PowerShell `Set-Content -Encoding UTF8` (v5) writes a BOM → `json.load` dies. Rewrite
   with `utf8NoBOM` or Python.

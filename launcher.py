@@ -355,6 +355,23 @@ def seppia_argv(binary: str, model: str, params: str, host: str, port: str) -> l
     return argv
 
 
+def binary_belongs_to_engine(binary: str, engine_id: str) -> bool:
+    """Is this executable inside that engine's versions directory?
+
+    Switching engines rewrites the params but historically left the previous engine's
+    path in the binary field, so a seppia command line ran llama-server.exe and the
+    server never came up ("invalid argument: serve"). An empty path is not judged here -
+    the launch path reports it separately.
+    """
+    eng = ENGINES.get(engine_id)
+    if not binary or not eng:
+        return True
+    try:
+        return Path(binary).resolve().is_relative_to(eng["versions_dir"].resolve())
+    except Exception:  # noqa: BLE001 - unresolvable paths are not a verdict
+        return True
+
+
 def engine_arch_supported(engine_id: str, model: str) -> tuple[bool, str, tuple[str, ...]]:
     """Does this engine implement the model's architecture?
 
@@ -1820,12 +1837,33 @@ class LLMLauncher(QMainWindow):
     def _on_engine_changed(self):
         eng = self._current_engine()
         self._log(f"Engine: {eng['label']} — versions: {eng['versions_dir']}")
-        # Load the new engine's default params — previous params are engine-specific
-        # and may contain unsupported flags (e.g. beellama's kvarn5, --kv-unified).
+        # Load the new engine's default params: previous params are engine-specific and may
+        # contain unsupported flags (e.g. beellama's kvarn5, --kv-unified).
         self.params_text.setPlainText(eng["default_params"])
         self._refresh_versions_list()
+        # The binary field must follow the engine too. Without this, seppia's command line
+        # ran the previous engine's llama-server.exe ("invalid argument: serve"), the server
+        # never started, and the advertised port showed nothing but an error in a browser.
+        current = self.bin_entry.text().strip() if hasattr(self, "bin_entry") else ""
+        if not binary_belongs_to_engine(current, self._current_engine_id()):
+            fixed = self._newest_engine_binary(eng)
+            if fixed:
+                self.bin_entry.setText(fixed)
+                self._log(f"Binary switched to {fixed}")
+            elif hasattr(self, "bin_entry"):
+                self.bin_entry.setText("")
+                self._log(f"{eng['label']}: no installed version yet — download or build one")
         # Persist engine selection so it survives restarts
         save_config({**self.cfg, "engine_id": self._current_engine_id()})
+
+    def _newest_engine_binary(self, eng: dict) -> str | None:
+        """Newest installed executable of this engine, or None when nothing is installed."""
+        versions = get_installed_versions(eng["versions_dir"], None,
+                                          eng.get("exe_name", "llama-server.exe"))
+        for v in versions:
+            if v.get("path"):
+                return v["path"]
+        return None
 
     def _check_updates(self):
         eng = self._current_engine()
@@ -2165,6 +2203,27 @@ class LLMLauncher(QMainWindow):
                         return
             except Exception:
                 pass  # DLL check is advisory; never block on its failure
+
+        # The binary must belong to the selected engine: switching engines rewrites the
+        # params but used to leave the previous engine's path in the field, so a seppia
+        # command line ran llama-server.exe ("invalid argument: serve", nothing on the
+        # port, a dead page in the browser). Repoint it, or refuse with a reason.
+        if not binary_belongs_to_engine(binary, self._current_engine_id()):
+            eng = self._current_engine()
+            fixed = self._newest_engine_binary(eng)
+            if fixed:
+                self._log(f"Binary belonged to another engine - switching to {fixed}")
+                binary = fixed
+                self.bin_entry.setText(fixed)
+            else:
+                self._log("Launch refused: the binary is not from the selected engine")
+                QMessageBox.warning(
+                    self, "Wrong engine binary",
+                    f"The selected binary does not belong to the "
+                    f"{eng['label']} engine:\n{binary}\n\n"
+                    f"Install a version of that engine (or point the field at its "
+                    f"llama-server.exe / seppia.exe), then launch again.")
+                return
 
         # Architecture gate: an engine may implement only some architectures (seppia:
         # qwen4exp / inkling2_loop). It reads any GGUF, but would exit at load with

@@ -93,5 +93,17 @@ if _q4.is_file() and _q35.is_file():
     check("llama.cpp is not architecture-gated",
           launcher.engine_arch_supported("llama.cpp", str(_q35))[0] is True)
 
+
+# the binary must belong to the selected engine (the stale-path bug that left nothing on 8888)
+_root = Path(__file__).resolve().parent.parent
+_sep = _root / "seppia" / "versions" / "v0.6.4" / "bin" / "seppia.exe"
+_be = _root / "beellama.cpp" / "versions" / "v0.5.0-cuda-13.5" / "llama-server.exe"
+check("a seppia binary belongs to the seppia engine",
+      launcher.binary_belongs_to_engine(str(_sep), "seppia") is True)
+check("a llama-server binary does not belong to the seppia engine",
+      launcher.binary_belongs_to_engine(str(_be), "seppia") is False)
+check("an empty binary path is not judged here",
+      launcher.binary_belongs_to_engine("", "seppia") is True)
+
 print("\n" + ("ALL OK" if not fails else f"FAILURES ({len(fails)}): {fails}"))
 sys.exit(1 if fails else 0)
