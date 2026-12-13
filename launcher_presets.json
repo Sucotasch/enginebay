@@ -94,5 +94,11 @@
     "host": "127.0.0.1",
     "port": "8888",
     "desc": "Qwen4-35B-A3B Q4_K_M (qwen4exp, 36.1 GB, 256 experts x8, 1M native), port 8888, 128K. MEASURED 2026-12-13 on b13171: 40.17 t/s decode and 1373 t/s prefill at 24.5K depth, 745 MB free; needle 3/3 at 84.7K tokens (1146 t/s). This is the community recipe: -ub 1024 plus --moe-cache-mib 1500 alongside --n-cpu-moe 22 - prefill gains +50% over the old -ub 512 shape. PLE (14.08 GB) on the CPU via -ot per_layer_token_embd=CPU; keep --fit off or the override is ignored (#33908). Verified alternatives: 64K + ncmoe 22 = 39.7 t/s; 64K + ncmoe 26 = 32.5 t/s with 3.8 GB free; 192K + ncmoe 24 = 35.8 t/s but only 443 MB free; 192K + ncmoe 28 = 29.7 t/s with 2.2 GB free. Do NOT enable draft-mtp on this file: -10% (7 MB nextn stub); the official mtp/dflash sidecars are the only real drafters. Needs llama.cpp with qwen4exp: b13004 minimum, tested b13171. Thinking on; --reasoning-effort low/off for fast answers."
+  },
+  "Qwen4-35B-A3B (seppia 256K)": {
+    "params": "--quant kv=seal2 --embed-host on --ctx 262144 --vram-budget 16gb --drafter none",
+    "host": "127.0.0.1",
+    "port": "8888",
+    "desc": "Qwen4-35B-A3B, ЛЮБОЙ обычный GGUF (проверено на lmstudio Q4_K_M 36.1 ГБ), движок seppia. 256K контекста: MEASURED 2026-12-13 на v0.6.4 - декод 68.11 t/s (два прогона 64.77/71.45), префилл 2364 t/s на глубине 48.9K, запас VRAM 1.0 ГБ, иголки 3/3 на 169.4K токенах. Для сравнения наш llama.cpp на 128K даёт 40.17 t/s. kv=seal2 - 2-битный SealKV, --embed-host держит таблицу PLE (20.5B) в RAM при 0 ГиБ VRAM, --vram-budget 16gb задаёт LRU экспертов. Без драфтера: MTP в этом файле - заглушка 7 МБ; официальный сайдкар ещё не проверен. Модель НЕ конвертируется и не копируется - движок читает GGUF по месту. Только для движка seppia: флаги --quant/--embed-host/--vram-budget другие движки не поймут."
   }
 }

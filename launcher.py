@@ -342,6 +342,36 @@ def default_engine_argv(binary: str, model: str, params: str,
     return argv
 
 
+def seppia_argv(binary: str, model: str, params: str, host: str, port: str) -> list[str]:
+    """seppia's shape: `seppia serve <model.gguf> --port N ...`.
+
+    It takes the model as a positional argument, has no -m/--host/--alias, and binds
+    127.0.0.1 itself. Everything else in the preset is native seppia flags
+    (--quant kv=seal2, --embed-host, --ctx, --vram-budget, --drafter).
+    """
+    argv = [binary, "serve", model, "--port", port]
+    if params:
+        argv += shlex.split(resolve_param_paths(params), posix=True)
+    return argv
+
+
+def _classify_seppia_asset(name: str):
+    """seppia ships one self-contained Windows zip per CUDA runtime.
+
+    seppia-windows-x86_64-cu134.zip -> ("bins", "cuda-13.4")
+    seppia-windows-x86_64-cu128.zip -> ("bins", "cuda-12.8")
+    The plain `seppia-windows-x86_64.zip` duplicates cu128, so it is skipped rather
+    than offered twice.
+    """
+    if not name.endswith(".zip") or "windows" not in name.lower():
+        return None
+    if "cu134" in name:
+        return ("bins", "cuda-13.4")
+    if "cu128" in name:
+        return ("bins", "cuda-12.8")
+    return None
+
+
 ENGINES = {
     "llama.cpp": {
         "label": "llama.cpp (upstream)",
@@ -389,6 +419,20 @@ ENGINES = {
         "incompatible_params": ("--kv-unified", "kvarn", "--kv-tail-tokens",
                                 "--spec-draft-n-max", "draft-mtp"),
     },
+    "seppia": {
+        "label": "seppia (GGUF-native — SealKV, PLE on host, long context)",
+        "repo": "sfumato-ai/seppia",
+        "api": "https://api.github.com/repos/sfumato-ai/seppia/releases",
+        "versions_dir": SCRIPT_DIR / "seppia" / "versions",
+        "classify": _classify_seppia_asset,
+        "exe_name": "seppia.exe",
+        "needs_cudart": False,          # the zip is self-contained (ships cublas/cudart)
+        "build_argv": seppia_argv,
+        "default_params": (
+            "--quant kv=seal2 --embed-host on --ctx 262144 "
+            "--vram-budget 16gb --drafter none"
+        ),
+    },
 
 }
 
@@ -402,17 +446,18 @@ ENGINES["ik_llama.cpp"]["versions_dir"].mkdir(parents=True, exist_ok=True)
 VERSIONS_DIR = ENGINES["llama.cpp"]["versions_dir"]
 
 
-def get_installed_versions(versions_dir: Path, active_path: str | None = None) -> list[dict]:
+def get_installed_versions(versions_dir: Path, active_path: str | None = None,
+                           exe_name: str = "llama-server.exe") -> list[dict]:
     versions = []
     if not versions_dir.exists():
         return versions
     for d in sorted(versions_dir.iterdir(), reverse=True):
         if d.is_dir():
-            exe = d / "llama-server.exe"
+            exe = d / exe_name
             if not exe.exists():
                 for sub in d.iterdir():
                     if sub.is_dir():
-                        exe = sub / "llama-server.exe"
+                        exe = sub / exe_name
                         if exe.exists():
                             break
             exe_str = str(exe) if exe.exists() else None
@@ -1739,7 +1784,8 @@ class LLMLauncher(QMainWindow):
         self.versions_list.clear()
         active = self.bin_entry.text().strip() if hasattr(self, 'bin_entry') else None
         eng = self._current_engine()
-        self.installed_versions = get_installed_versions(eng["versions_dir"], active)
+        self.installed_versions = get_installed_versions(
+            eng["versions_dir"], active, eng.get("exe_name", "llama-server.exe"))
         if not self.installed_versions:
             self.versions_list.addItem("  (no installed versions)")
             return
@@ -1787,6 +1833,7 @@ class LLMLauncher(QMainWindow):
 
                 installed_names = [v["name"] for v in self.installed_versions]
                 show_preview = self.preview_cb.isChecked() if hasattr(self, "preview_cb") else False
+                needs_cudart = eng.get("needs_cudart", True)
                 groups = defaultdict(dict)
                 for r in releases[:10]:
                     if r.get("draft"):
@@ -1807,14 +1854,16 @@ class LLMLauncher(QMainWindow):
 
                 available = []
                 for (tag, cuda), assets in groups.items():
-                    if "cudart" not in assets or "llama" not in assets:
+                    if "llama" not in assets:
                         continue
-                    total_size = assets["cudart"]["size"] + assets["llama"]["size"]
+                    if needs_cudart and "cudart" not in assets:
+                        continue
+                    total_size = assets["llama"]["size"] + (assets.get("cudart", {}).get("size") or 0)
                     available.append({
                         "tag": tag,
                         "cuda": cuda,
-                        "cudart_url": assets["cudart"]["url"],
-                        "cudart_size": assets["cudart"]["size"],
+                        "cudart_url": (assets.get("cudart") or {}).get("url"),
+                        "cudart_size": (assets.get("cudart") or {}).get("size") or 0,
                         "llama_url": assets["llama"]["url"],
                         "llama_size": assets["llama"]["size"],
                         "total_size": total_size,
@@ -1974,10 +2023,14 @@ class LLMLauncher(QMainWindow):
             cudart_zip = eng["versions_dir"] / f"_{dest_name}-cudart.zip"
             llama_zip = eng["versions_dir"] / f"_{dest_name}-bins.zip"
             try:
-                fetch(cudart_url, "downloading 1/2 (cudart)", cudart_zip)
-                if llama_url:
-                    self._set_progress_signal.emit("downloading 2/2...")
-                    fetch(llama_url, "downloading 2/2 (bins)", llama_zip)
+                if cudart_url:
+                    fetch(cudart_url, "downloading 1/2 (cudart)", cudart_zip)
+                    if llama_url:
+                        self._set_progress_signal.emit("downloading 2/2...")
+                        fetch(llama_url, "downloading 2/2 (bins)", llama_zip)
+                elif llama_url:
+                    # self-contained asset (seppia ships one zip with its CUDA runtime inside)
+                    fetch(llama_url, "downloading (bins)", llama_zip)
 
                 self._set_progress_signal.emit("extracting...")
                 dest.mkdir(parents=True, exist_ok=True)
@@ -1986,8 +2039,9 @@ class LLMLauncher(QMainWindow):
                 # strips '..', leading slashes and drive qualifiers from member
                 # names, so no path check is needed here (Audit.md F-07 was
                 # measured and is not exploitable on CPython).
-                with zipfile.ZipFile(cudart_zip) as zf:
-                    zf.extractall(dest)
+                if cudart_url:
+                    with zipfile.ZipFile(cudart_zip) as zf:
+                        zf.extractall(dest)
 
                 if llama_url:
                     with zipfile.ZipFile(llama_zip) as zf:
@@ -2111,7 +2165,9 @@ class LLMLauncher(QMainWindow):
         try:
             # Build argv as a list (no shell) so nested quotes in params
             # (e.g. --chat-template-kwargs "{...}") survive verbatim.
-            argv = default_engine_argv(binary, model, params, host, port)
+            # An engine may bring its own argv shape (seppia: `serve <model> --port N`, no -m).
+            builder = ENGINES.get(self._current_engine_id(), {}).get("build_argv") or default_engine_argv
+            argv = builder(binary, model, params, host, port)
             self._log(f"Launching: {' '.join(argv)}")
             self.process = subprocess.Popen(
                 argv,

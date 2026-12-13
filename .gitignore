@@ -39,3 +39,8 @@ scripts/_research_repos/_key_issues.txt
 scripts/_research_repos/_summary.json
 scripts/_research_moe/_router_test.ini
 scripts/_research_moe/_router_test.log
+
+# seppia engine binaries (downloaded by the launcher; never committed)
+seppia/versions/
+seppia/_dl/
+seppia/*.log

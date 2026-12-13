@@ -49,13 +49,35 @@ launcher.default_engine_argv("s", "m.gguf", "--temp 1.0", "h", "1")
 launcher.resolve_param_paths = _real
 check("params go through resolve_param_paths", _called.get("s") == "--temp 1.0", _called)
 
-# registry: the three engines, nothing else
-check("exactly the three llama.cpp-family engines are registered",
-      sorted(launcher.ENGINES) == ["beellama.cpp", "ik_llama.cpp", "llama.cpp"],
+# registry: the llama.cpp family plus seppia (GGUF-native, its own argv shape)
+check("the registered engines are llama.cpp, beellama.cpp, ik_llama.cpp and seppia",
+      sorted(launcher.ENGINES) == ["beellama.cpp", "ik_llama.cpp", "llama.cpp", "seppia"],
       sorted(launcher.ENGINES))
-check("no engine carries half-finished launch hooks",
-      all(not ({"build_argv", "env", "prepare_argv", "entry_rel"} & set(v))
+# build_argv is a supported hook (seppia needs `serve <model> --port N`); the Strata-era
+# hooks (env / prepare_argv / entry_rel) are gone and must stay gone.
+check("no engine carries the removed launch hooks",
+      all(not ({"env", "prepare_argv", "entry_rel"} & set(v))
           for v in launcher.ENGINES.values()))
+check("every build_argv hook is callable",
+      all(callable(v["build_argv"]) for v in launcher.ENGINES.values() if "build_argv" in v))
+
+# seppia's shape: serve <model> --port N, no -m/--host/--alias
+_sp = launcher.seppia_argv("seppia.exe", "m.gguf", "--quant kv=seal2 --ctx 262144", "h", "8888")
+check("seppia argv starts with serve and the model path",
+      _sp[:3] == ["seppia.exe", "serve", "m.gguf"], _sp[:3])
+check("seppia argv passes the port and the preset flags",
+      _sp[3:] == ["--port", "8888", "--quant", "kv=seal2", "--ctx", "262144"], _sp[3:])
+check("seppia argv has no llama-server-only flags",
+      not ({"-m", "--host", "--alias"} & set(_sp)), _sp)
+check("seppia ships a self-contained asset (no separate cudart)",
+      launcher.ENGINES["seppia"].get("needs_cudart") is False)
+check("seppia looks for its own executable name",
+      launcher.ENGINES["seppia"].get("exe_name") == "seppia.exe")
+check("seppia asset classifier accepts cu134 and cu128 only",
+      launcher._classify_seppia_asset("seppia-windows-x86_64-cu134.zip") == ("bins", "cuda-13.4")
+      and launcher._classify_seppia_asset("seppia-windows-x86_64-cu128.zip") == ("bins", "cuda-12.8")
+      and launcher._classify_seppia_asset("seppia-windows-x86_64.zip") is None
+      and launcher._classify_seppia_asset("seppia-linux-x86_64.tar.gz") is None)
 
 print("\n" + ("ALL OK" if not fails else f"FAILURES ({len(fails)}): {fails}"))
 sys.exit(1 if fails else 0)

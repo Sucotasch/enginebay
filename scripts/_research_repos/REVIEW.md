@@ -1259,3 +1259,44 @@ Project directory: **15.05 GB -> 9.69 GB**. What remains is the engine binaries 
 (llama.cpp x4, beellama x3, ik_llama x1 = 7.2 GB), the venv (0.24), the research notes (0.9) and
 a `vllm_research` clone (0.26). This is a multi-engine launcher: the builds are the bulk, and each
 one is re-downloadable from the GUI.
+
+## 20. seppia v0.6.4 on our own Q4_K_M: the first engine that beats llama.cpp (2026-12-13)
+
+Official Windows build `seppia-windows-x86_64-cu134.zip` (v0.6.4, 2026-12-09, 547 MB), unpacked
+to `seppia/versions/v0.6.4/`. Command, on the very file we use for llama.cpp - **no conversion,
+Rule 0 satisfied**:
+
+```
+seppia.exe serve <Qwen4-35B-A3B-Q4_K_M.gguf> --quant kv=seal2 --embed-host on \
+  --ctx 131072|262144 --vram-budget 16gb --drafter none --port 8111
+```
+
+| Config | decode (250 tok, 2 runs) | prefill 4.2K | prefill deep | free VRAM | needle |
+|---|---:|---:|---:|---:|---|
+| llama.cpp b13171, 128K preset | **40.17** | 891 | 1373 (24.5K) | 745 MB | 3/3 @ 84.7K (1146 t/s) |
+| **seppia, 128K** | **70.56** (67.14 / 73.99) | 1234 | **2286 (24.5K)** | 1006-1122 MB | **3/3 @ 84.7K (2153 t/s, 39.3 s)** |
+| **seppia, 256K** | **68.11** (64.77 / 71.45) | 1236 | **2364 (48.9K, 20.7 s)** | 1002-1118 MB | **3/3 @ 169.4K (2176 t/s, 77.8 s)** |
+
+So on the same weights, same 16 GB card: **+76 % decode, +57-72 % prefill, and a 256K context
+that llama.cpp cannot offer at safe headroom at any speed** (its 256K attempt was 29-31 t/s with
+24 CPU layers). Ready time 24 s, which is faster than our llama.cpp load as well.
+
+Why it is legitimate under Rule 0: seppia reads the GGUF in place. `--embed-host` keeps the
+20.5B PLE table in host RAM at 0 GiB VRAM (the same idea we implement with
+`-ot per_layer_token_embd=CPU`, built in), `--quant kv=seal2` is 2-bit trellis KV (their
+SealKV), `--vram-budget 16gb` sizes the expert LRU, and the drafter is optional
+(`--drafter none` here, so these numbers are WITHOUT speculative decoding).
+
+Caveats to keep:
+
+- `kv=seal2` is 2-bit KV; the needle gate passes at 65 % of both contexts, but a full QA pack on
+  a long document is still owed before we call the quality equal to q8_0 KV.
+- One file, one engine version, two runs each. The two runs differ by ~7-10 % (67.1/74.0,
+  64.8/71.5) - consistent with our own noise band.
+- No drafter yet: seppia supports `--drafter mtp|dflash2|dspark`, and its published numbers lean
+  on them. Our file's in-file MTP head is the 7 MB stub, so a real drafter needs the official
+  sidecar.
+- 256K costs 1.8 GB of "parking" and still leaves ~1.0 GB free, so it passes our 600 MB rule.
+
+Next: integrate as engine E1 (versions dir + `ENGINES` entry + preset at 256K), then try the
+official MTP sidecar, then E2 atomic-engine.
