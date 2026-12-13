@@ -9,7 +9,7 @@ not the code (their licences differ: Unsloth AGPL, Quartermaster MIT, giga-strat
 
 | # | Engine | Why it passes Rule 0 | What it brings | Steps |
 |---|---|---|---|---|
-| E1 | **seppia** (sfumato-ai; `timoncool` fork for Windows) | reads GGUF directly (`serve <file.gguf> --quant kv=seal2 --embed-host --ctx N`) | GGUF-native, `--embed-host` = PLE in RAM at 0 GiB VRAM (our trick, built in), `--vram-budget` for 12/16 GiB, SealKV, 1M ctx, OpenAI + Anthropic endpoints, `warmup`/`doctor` | 1) take the Windows build (upstream 530 MB, or the fork's 606 MB with MSVC/CUDA-13.5 fixes); 2) `ENGINES` entry + `default_params`; 3) smoke test on OUR Q4 file at 64K (no conversion, by design); 4) measure decode/prefill vs llama.cpp; 5) preset with `--vram-budget 16gb` |
+| E1 | **seppia** — **DONE 2026-12-13** (v0.6.4, official Windows build) | reads GGUF directly (`serve <file.gguf> --quant kv=seal2 --embed-host --ctx N`) | GGUF-native, `--embed-host` = PLE in RAM at 0 GiB VRAM (our trick, built in), `--vram-budget` for 12/16 GiB, SealKV, 1M ctx, OpenAI + Anthropic endpoints, `warmup`/`doctor` | 1) take the Windows build (upstream 530 MB, or the fork's 606 MB with MSVC/CUDA-13.5 fixes); 2) `ENGINES` entry + `default_params`; 3) smoke test on OUR Q4 file at 64K (no conversion, by design); 4) measure decode/prefill vs llama.cpp; 5) preset with `--vram-budget 16gb` |
 | E2 | **atomic-engine** | drop-in `llama-server` binary (no conversion) | same CLI as our engines, drop-in for the existing presets | 1) confirm the Windows archive layout; 2) `ENGINES` entry with `classify()` like beellama; 3) run one of our existing MoE presets unchanged; 4) compare against the current engine on the same file |
 
 Test order: E1 smoke first (it is the one with a real capability gap — 16 GiB budget), E2 is
@@ -46,3 +46,13 @@ quality-of-life win); **E1, E2** in parallel with F3/F4; the rest after.
 - Strata removed from the app; cache on `G:` deleted (33.9 GB); two forgotten bundles deleted.
 - Project dir 15.05 → 9.44 GB. Remaining bulk is the engine binaries (7.2 GB) — all
   re-downloadable from the launcher.
+
+## 5. E1 closed (2026-12-13)
+
+seppia v0.6.4 is the fourth engine: `ENGINES["seppia"]` with `exe_name`, `needs_cudart: False`,
+`build_argv` (`serve <model> --port N`) and `supported_arch`; preset `Qwen4-35B-A3B (seppia 256K)`;
+`scripts/test_engine_argv.py` covers the argv shape, the asset classifier, the cudart exemption and
+the architecture gate. Verified: 68.11 t/s at 256K, needle 3/3 at three depths, QA 26/26,
+deterministic, no loops, `--drafter none` (MTP buys ~5% and costs headroom). Remaining for later:
+a QA pass on a very long document (the needle covers retrieval, not summarisation), and the same
+treatment for Inkling-2-Mini if we ever want it on this engine.

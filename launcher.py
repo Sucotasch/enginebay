@@ -355,6 +355,26 @@ def seppia_argv(binary: str, model: str, params: str, host: str, port: str) -> l
     return argv
 
 
+def engine_arch_supported(engine_id: str, model: str) -> tuple[bool, str, tuple[str, ...]]:
+    """Does this engine implement the model's architecture?
+
+    An engine may declare `supported_arch` (seppia implements only qwen4exp and
+    inkling2_loop; it reads ANY GGUF, but its kernels are per-architecture). Returns
+    (ok, arch, allowed). No declaration, no metadata or an unreadable file never
+    blocks - the engine itself stays the judge, this only prevents a confusing crash.
+    """
+    allowed = tuple(ENGINES.get(engine_id, {}).get("supported_arch") or ())
+    if not allowed or diag is None:
+        return True, "", allowed
+    try:
+        arch = (diag.gguf_metadata(model) or {}).get("arch") or ""
+    except Exception:  # noqa: BLE001 - unreadable metadata is not a verdict
+        return True, "", allowed
+    if not arch:
+        return True, "", allowed
+    return arch in allowed, str(arch), allowed
+
+
 def _classify_seppia_asset(name: str):
     """seppia ships one self-contained Windows zip per CUDA runtime.
 
@@ -428,6 +448,9 @@ ENGINES = {
         "exe_name": "seppia.exe",
         "needs_cudart": False,          # the zip is self-contained (ships cublas/cudart)
         "build_argv": seppia_argv,
+        # reads ANY GGUF, but its kernels are per-architecture (measured: it refuses
+        # qwen35 with "unsupported architecture 'qwen35'")
+        "supported_arch": ("qwen4exp", "inkling2_loop"),
         "default_params": (
             "--quant kv=seal2 --embed-host on --ctx 262144 "
             "--vram-budget 16gb --drafter none"
@@ -2142,6 +2165,18 @@ class LLMLauncher(QMainWindow):
                         return
             except Exception:
                 pass  # DLL check is advisory; never block on its failure
+
+        # Architecture gate: an engine may implement only some architectures (seppia:
+        # qwen4exp / inkling2_loop). It reads any GGUF, but would exit at load with
+        # "unsupported architecture", so say so here instead of a crash.
+        arch_ok, arch, allowed = engine_arch_supported(self._current_engine_id(), model)
+        if not arch_ok:
+            msg = (f"The {self._current_engine_id()} engine does not support the architecture "
+                   f"'{arch}' of this file (it implements: {', '.join(allowed)}).\n\n"
+                   f"Pick another engine, or run this model on one of them.")
+            self._log(f"Launch refused: {arch} is not supported by {self._current_engine_id()}")
+            QMessageBox.warning(self, "Engine does not support this model", msg)
+            return
 
         # VRAM guard: warn (yellow) or ask (red) before launch. Presets are
         # never modified — the dialog only offers options for this one launch.

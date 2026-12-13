@@ -2,10 +2,11 @@
 
 ## What this is
 
-Windows-only llama.cpp launcher (`launcher.py`, PyQt6) wrapping **three** `llama-server`
-engines behind one OpenAI-compatible API (port 8080 / 8888) for the Hermes CLI and
-DeepSeek Harness GUI. Target box: RTX 4070 Ti SUPER 16 GB, i7-5820K, CUDA 13.1.
-Reference speed: Qwen3.8-27B IQ4_KT/KS, 96K pure, **35.9 t/s** (ik_llama).
+Windows-only launcher (`launcher.py`, PyQt6) wrapping **four** engines — three `llama-server`
+forks and **seppia** (its own `serve <model> --port N` shape) — behind one OpenAI-compatible API
+(port 8080 / 8888) for the Hermes CLI and DeepSeek Harness GUI. Target box: RTX 4070 Ti SUPER
+16 GB, i7-5820K, CUDA 13.1. Reference speed: Qwen3.8-27B IQ4_KT/KS, 96K pure, **35.9 t/s**
+(ik_llama); Qwen4-35B-A3B Q4_K_M at 256K, **68.1 t/s** (seppia, measured 2026-12-13).
 
 ## Architecture (read before editing)
 
@@ -275,6 +276,16 @@ wrong conclusions in one week (Inkling "16.5 vs 23", prefill "12.7 vs 27.8", v0.
     38.65 on the same file - see `REVIEW.md` §19.
   - Integration targets that pass: **seppia** (GGUF-native, Windows sm_89 build) and
     **atomic-engine** (drop-in `llama-server`).
+  - **seppia is integrated and verified (2026-12-13).** Qwen4-35B-A3B Q4_K_M on our card:
+    **256K -> 68.11 t/s** decode (64.77/71.45), 2364 t/s prefill at 48.9K, 1.0 GB free;
+    128K -> 70.56 t/s, 2286 t/s at 24.5K. llama.cpp on the same file and context: 40.17 t/s.
+    Gates all pass: needle 3/3 at 37.7K / 103.5K / 169.4K, QA **26/26** (math 10/10, code 6/6,
+    mcq 10/10), deterministic at temp 0, 0 loops - `kv=seal2` (2-bit KV) did not cost quality.
+    **`--drafter none` is the right default**: the in-file MTP head gives 74.4 t/s and the
+    official 2 GB sidecar also 74.4 (inside our +/-8% noise) while costing ~0.3 GB of headroom.
+    **Architecture limit:** it reads ANY GGUF, but implements only `qwen4exp` and
+    `inkling2_loop` - a qwen35 file exits with "unsupported architecture 'qwen35'", so the
+    launcher checks `supported_arch` before launching and refuses with a clear message.
 - **EngineBay is a multi-engine shell, not a llama.cpp launcher.** "Not llama.cpp-shaped" is
   not a disqualifier: a candidate qualifies on (a) Windows availability (shipped binaries or
   buildable with our MSVC+CUDA toolchain), (b) a capability the current engines lack, (c) still

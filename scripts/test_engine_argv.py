@@ -79,5 +79,19 @@ check("seppia asset classifier accepts cu134 and cu128 only",
       and launcher._classify_seppia_asset("seppia-windows-x86_64.zip") is None
       and launcher._classify_seppia_asset("seppia-linux-x86_64.tar.gz") is None)
 
+
+# seppia implements only some architectures - it reads ANY GGUF but its kernels are per-arch
+check("seppia declares the architectures it implements",
+      launcher.ENGINES["seppia"].get("supported_arch") == ("qwen4exp", "inkling2_loop"),
+      launcher.ENGINES["seppia"].get("supported_arch"))
+_q4 = Path(r"G:\Ai\lmstudio-community\Qwen4-35B-A3B-GGUF\Qwen4-35B-A3B-Q4_K_M.gguf")
+_q35 = Path(r"G:\Ai\Models\qwen3.8-27b-IQ4_XS\qwen3.8-27b-IQ4_XS-pure.gguf")
+if _q4.is_file() and _q35.is_file():
+    check("seppia accepts qwen4exp", launcher.engine_arch_supported("seppia", str(_q4))[0] is True)
+    check("seppia refuses qwen35 (measured: it exits at load)",
+          launcher.engine_arch_supported("seppia", str(_q35))[0] is False)
+    check("llama.cpp is not architecture-gated",
+          launcher.engine_arch_supported("llama.cpp", str(_q35))[0] is True)
+
 print("\n" + ("ALL OK" if not fails else f"FAILURES ({len(fails)}): {fails}"))
 sys.exit(1 if fails else 0)

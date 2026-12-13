@@ -1300,3 +1300,25 @@ Caveats to keep:
 
 Next: integrate as engine E1 (versions dir + `ENGINES` entry + preset at 256K), then try the
 official MTP sidecar, then E2 atomic-engine.
+
+### Verification completed the same evening
+
+| Check | Result |
+|---|---|
+| needle at 37.7K / 103.5K / 169.4K tokens (256K config) | **3/3 at every depth**, prefill 1813 / 2166 / 2186 t/s |
+| QA pack (math, code-compile, MCQ) | **26/26** (10/10, 6/6, 10/10) - better than the llama.cpp run's 25/26 |
+| determinism at temp 0, same prompt twice | identical |
+| looping answers | 0 |
+| drafter `mtp` with the in-file 7 MB stub | 74.38 t/s (68.44/80.31) |
+| drafter `mtp` with the official `mtp-Qwen4-35B-A3B-Q8_0.gguf` (2.01 GB) | 74.42 t/s (67.94/80.91) |
+| no drafter | 70.56 t/s (67.14/73.99), 1.0-1.1 GB free |
+
+The two drafter arms land on the same number inside our +/-8% noise, so MTP buys ~5% and costs
+~0.3 GB of headroom: **ship `--drafter none`**. The acceptance counter in seppia's own perf line
+read `accept=1.04/rnd`, i.e. the draft head barely extends a window on this file.
+
+**Architecture limit, measured:** the dense Qwen3.8-27B (`qwen35`) is refused at load -
+`unsupported architecture 'qwen35'`. seppia reads any GGUF but implements only `qwen4exp` and
+`inkling2_loop`. That is a capability boundary, not a Rule 0 violation (no conversion, no
+copy), and the launcher now enforces it: `ENGINES["seppia"]["supported_arch"]` plus
+`engine_arch_supported()` checked before launch, with a dialog instead of a crash.
