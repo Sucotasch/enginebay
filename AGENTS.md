@@ -292,6 +292,15 @@ wrong conclusions in one week (Inkling "16.5 vs 23", prefill "12.7 vs 27.8", v0.
     **Architecture limit:** it reads ANY GGUF, but implements only `qwen4exp` and
     `inkling2_loop` - a qwen35 file exits with "unsupported architecture 'qwen35'", so the
     launcher checks `supported_arch` before launching and refuses with a clear message.
+    **Sampling:** the preset and the engine defaults carry Qwen4's own generation_config
+    (temperature 1.0, top_p 0.95, top_k 20, min_p 0) because seppia applies server-side
+    defaults when a request omits them; the E2E test proves the shipped flags are accepted.
+    **Thinking:** seppia forwards the template variables - `chat_template_kwargs
+    {"reasoning_effort": "off"}` and `enable_thinking: false` both give 0 reasoning
+    tokens (134 by default, 80 at `low`) - so the level is per-request, no launch flag.
+    Two seppia presets ship: thinking and non-thinking samplers. llama.cpp needs
+    `--reasoning off` at launch and 500s on a bare `reasoning_effort: off`; its two
+    presets mirror this. `scripts/test_qwen4_presets.py` guards all four.
 - **EngineBay is a multi-engine shell, not a llama.cpp launcher.** "Not llama.cpp-shaped" is
   not a disqualifier: a candidate qualifies on (a) Windows availability (shipped binaries or
   buildable with our MSVC+CUDA toolchain), (b) a capability the current engines lack, (c) still

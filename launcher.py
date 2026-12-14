@@ -470,8 +470,9 @@ ENGINES = {
         "supported_arch": ("qwen4exp", "inkling2_loop"),
         "default_params": (
             "--quant kv=seal2 --embed-host on --ctx 262144 "
-            "--vram-budget 16gb --drafter none"
-        ),
+            "--vram-budget 16gb --drafter none "
+        
+            "--temperature 1.0 --top-p 0.95 --top-k 20 --min-p 0.0 --presence-penalty 0.0 --frequency-penalty 0.0 --repeat-penalty 1.0"),
     },
 
 }

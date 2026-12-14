@@ -639,3 +639,84 @@ normal elevated console.
 
 Each conversion costs **~34 GB** (trunk 20 + PLE 14 + pack 0.8) and is reproducible with one
 command. The work dir is deleted after every attempt; never keep two.
+
+## 18. Sampling: what the model asks for, and where each engine takes it (2026-12-14)
+
+`Qwen/Qwen4-35B-A3B/generation_config.json` (fetched 2026-12-14):
+
+```
+do_sample true, temperature 1.0, top_p 0.95, top_k 20
+eos_token_id [248046, 248044], bos/pad 248044
+```
+
+No `min_p` and no repetition/presence penalties - those stay at their neutral defaults.
+
+- **llama.cpp**: the preset carries them as request defaults (`--temp 1.0 --top-p 0.95
+  --top-k 20 --min-p 0.0 --presence-penalty 0.0 --repeat-penalty 1.0`), which apply when a
+  client sends no sampling of its own.
+- **seppia**: the same knobs exist as **server-side defaults**: `--temperature`, `--top-p`,
+  `--top-k`, `--min-p`, `--presence-penalty`, `--frequency-penalty`, `--repeat-penalty`
+  (`serve --help`). The first version of the preset shipped **without** them, so a client that
+  omitted sampling got whatever the engine defaults were - the model's own numbers were not
+  guaranteed. Fixed 2026-12-14: the preset and `ENGINES["seppia"]["default_params"]` both carry
+  `--temperature 1.0 --top-p 0.95 --top-k 20 --min-p 0.0 --presence-penalty 0.0
+  --frequency-penalty 0.0 --repeat-penalty 1.0`.
+- **Verified**: `scripts/test_seppia_e2e.py` now launches the preset verbatim, sends a chat
+  request with NO sampling fields, and gets a real answer (server-side defaults in effect).
+
+### Two sampler profiles, and how thinking is actually controlled (2026-12-14)
+
+The card's Best Practices give **two** profiles, not one:
+
+| Mode | temperature | top_p | top_k | min_p | presence | repetition |
+|---|---:|---:|---:|---:|---:|---:|
+| Thinking (default `high`) | 1.0 | 0.95 | 20 | 0.0 | 0.0 | 1.0 |
+| Non-thinking | **0.7** | **0.80** | 20 | 0.0 | **1.5** | 1.0 |
+
+Thinking itself is a **chat-template variable**, not a sampler knob: `reasoning_effort` with
+`xhigh / high (default) / low / off`, plus the older `enable_thinking` (False == off). Where it
+lives: llama.cpp - `chat_template_kwargs` per request, or the launch flag `--reasoning
+on|auto|off`; Ollama - `think`; LM Studio - the Reasoning Effort field.
+
+Community guidance (artificialignorance.net, checked against the card and llama.cpp docs):
+`high` for agents/tool calls/multi-step code, `low` for chat and quick edits, `off` only for
+glance-checkable jobs, `xhigh` for hard problems; the `high -> xhigh` step is much larger than
+`low -> high`. Two traps: a level under a name the server does not forward to the template is
+dropped silently, and **`{"reasoning_effort": "off"}` alone can 500 in llama-server** because it
+passes `enable_thinking=true` to the template by default - turn thinking off with `--reasoning
+off` at launch or `enable_thinking: false` per request, never both switches disagreeing.
+
+Measured by Classmethod (Qwen4 NVFP4, DGX Spark, 15 tasks x 3 runs): **35/45 with thinking off
+vs 39-41/45 with it on**; among `low/high/xhigh` no difference detectable (41/39/40). Their
+note: a simple question can finish thinking almost immediately even at `xhigh`, so the level
+name does not predict the thinking length.
+
+What seppia does (measured 2026-12-14, v0.6.4, same prompt, `max_tokens 400`):
+
+| Request | completion tokens | reasoning tokens |
+|---|---:|---:|
+| default (no control fields) | 222 | **134** |
+| `chat_template_kwargs {"reasoning_effort": "off"}` | 59 | **0** |
+| `enable_thinking: false` | 61 | **0** |
+| `chat_template_kwargs {"reasoning_effort": "low"}` | 167 | 80 |
+
+So seppia forwards the template variables and needs no launch flag; its server-side sampler
+defaults only decide what a request that sends no sampling gets. That is why there are two
+seppia presets.
+
+A practical trap we hit ourselves: with `max_tokens: 8` the answer came back **empty** - all
+eight tokens went into reasoning. Effort is not a budget; a client that caps `max_tokens` low
+can spend the whole allowance thinking.
+
+### Shipped Qwen4 presets after this
+
+| Preset | Engine | Mode | Sampler |
+|---|---|---|---|
+| `Qwen4-35B-A3B (MoE)` | llama.cpp | thinking (`--reasoning auto --reasoning-effort high`) | thinking profile |
+| `Qwen4-35B-A3B (MoE non-thinking)` | llama.cpp | `--reasoning off` | non-thinking profile |
+| `Qwen4-35B-A3B (seppia 256K)` | seppia | thinking by default, effort per request | thinking profile |
+| `Qwen4-35B-A3B (seppia 256K non-thinking)` | seppia | effort per request (client sends off/false) | non-thinking profile |
+
+`scripts/test_qwen4_presets.py` guards all four: existence, the exact official values per mode,
+`--reasoning off` only in the llama.cpp non-thinking preset, no model paths, and no llama.cpp
+sampler spelling leaking into the seppia ones.
