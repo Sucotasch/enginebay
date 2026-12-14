@@ -1398,3 +1398,58 @@ capability on paper, not quality. Removed `atomic-engine/` (0.67 GB of binaries)
 `_atomic_BENCHMARK_PROTOCOL.md`, `_atomic_MANAGEMENT_PROTOCOL.md`, `_atomic_SPLIT_SERVE.md`,
 `_atomic_bench_server.py`) so the numbers above stay checkable. Do not re-download to re-measure
 without a new reason: correctness first, claims after.
+
+## 22. Two 2026-12 candidates: Betelgeuse (near miss on this card) and Basalt (not this box) (2026-12-14)
+
+Both repositories were read, their release artifacts inspected, and Betelgeuse was actually run here.
+Verdicts use the three admission criteria in AGENTS.md (Windows availability, a capability the current
+engines lack, launcher manageability) plus Rule 0.
+
+### Betelgeuse-AI/Betelgeuse v0.10.0 (MIT, C++ llama.cpp fork, ~726 stars)
+
+**What it adds on paper:** a llama.cpp fork for out-of-core MoE - host-backed **BasinKV** NVFP4 KV at
+up to 512K on a 12 GB card, phase-aware prefill, MoE expert cache, optional DFlash2/Sagittarius-A
+drafters, native Inkling from Safetensors (Linux only). Windows package:
+`betelgeuse-0.10.0-windows-x86_64-cuda13.zip`, 469 MB, GGUF only.
+
+**Measured here (RTX 4070 Ti SUPER, sm_89, driver 610.62, 64 GB RAM):**
+
+| Test | Result |
+|---|---|
+| `bel-server --version` on sm_89 | 0.10.0 runs; the sm_86-only SASS still executes (PTX forward compatibility on the plain CUDA path) |
+| Inkling 2 Mini GGUF, 64K, same preset as llama.cpp | **45.06 t/s** decode (43.95-45.23 over 6x256), prefill **576.7 t/s** at 9053 tok, QA **24/26**, template 6867 chars; llama.cpp b13171 on the same file: 39.10 / 806.6 / 24/26 |
+| Qwen4 512K BasinKV (`-ctk nvfp4 --kv-host-mib 3072 --moe-cache-mib 2560`) | **FAILS**: `BEL_QSA_HOST_MIB requires a CUDA backend with tiled QSA support` |
+| Qwen4 128K GPU-resident NVFP4 | same QSA error (the tiled-QSA kernels are absent from the sm_86 build) |
+| Qwen4 128K legacy (`-cmoe`, q8_0 KV, expert cache) | 27.04 t/s decode / 373 t/s prefill - far below llama.cpp b13171 (53.4) and seppia (70.6) |
+
+The release is explicit that this is expected: `build-info.json` lists
+`supported_gpu_architectures: ["sm_86"]`, and v0.9.0 notes say "Windows release binaries support GGUF
+and are compile-tested. Their runtime performance has not been measured on a Windows GPU." Its
+differentiator (host-backed 512K KV) needs the arch-specific tiled-QSA kernels this package does not
+contain.
+
+**Decision: NOT integrated today.** It fails criterion (b) on this card - the capability that would
+justify a fifth engine is unreachable with the shipped binary - and its fallback GGUF path is slower
+than our engines on Qwen4 while giving only +15% decode for Inkling at -28% prefill on an officially
+compile-tested-only Windows build. A source build for sm_89 is the only route; the repository metadata
+is ~390 GB and a CUDA build on this 6-core box is hours, so it is not a "today" integration. Re-open
+if an Ada/sm_89 Windows build ships; then validate 512K BasinKV and the Inkling/needle gates. Package
+and logs were deleted after the run.
+
+### jesdga95/basalt v0.7.3 (MIT, C++, ~6.9k stars) and orex2121/Basalt-Easy
+
+- **Hardware:** Basalt requires an **NVIDIA Blackwell GPU (sm_120)**; its platforms doc says every
+  path and architecture is Blackwell-only except one older multi-GPU peer tier. Our card is Ada
+  sm_89, so it cannot run (fails criterion (a)).
+- **Rule 0:** it serves a **`.basalt` pack** built from GGUF/Safetensors by
+  `tools/convert/convert.py` - weights, tokenizer, chat template, drafters and vision projector in
+  one derived file. That is the required derived copy Rule 0 forbids (the Strata class), independent
+  of hardware.
+- **Basalt-Easy** is a portable Windows installer/launcher (Python settings UI + per-model BATs) for
+  Basalt, not an engine; it inherits both constraints and adds a wrapper layer.
+
+**Decision: rejected for this box and for the project rule (hardware + Rule 0).** Nothing installed;
+only repo metadata and docs were read.
+
+Sources: the three GitHub READMEs, `docs/models.md`/`docs/platforms.md`/`docs/model-file.md`, release
+`build-info.json` and v0.9.0/v0.10.0 release notes, plus the measured runs above.

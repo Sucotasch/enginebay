@@ -329,6 +329,14 @@ wrong conclusions in one week (Inkling "16.5 vs 23", prefill "12.7 vs 27.8", v0.
     Two seppia presets ship: thinking and non-thinking samplers. llama.cpp needs
     `--reasoning off` at launch and 500s on a bare `reasoning_effort: off`; its two
     presets mirror this. `scripts/test_qwen4_presets.py` guards all four.
+- **2026-12-14 evaluation of two new candidates** (details REVIEW.md §22): **Betelgeuse**
+  (MIT llama.cpp fork, GGUF) ships a Windows CUDA13 package built for **sm_86 only**. On our sm_89
+  the plain CUDA path runs (Inkling GGUF 45.06 t/s vs b13171 39.10, prefill 577 vs 807, QA 24/26),
+  but its differentiator - host-backed BasinKV 512K / NVFP4 KV - dies with "requires a CUDA backend
+  with tiled QSA support", and the legacy Qwen4 path is only 27.0 t/s vs 53.4 (llama.cpp) / 70.6
+  (seppia). Not integrated until an Ada/sm_89 build exists. **Basalt** needs Blackwell (sm_120) and
+  serves a derived `.basalt` pack (Rule 0), so it is rejected for this box; **Basalt-Easy** is only a
+  portable wrapper around it.
 - **EngineBay is a multi-engine shell, not a llama.cpp launcher.** "Not llama.cpp-shaped" is
   not a disqualifier: a candidate qualifies on (a) Windows availability (shipped binaries or
   buildable with our MSVC+CUDA toolchain), (b) a capability the current engines lack, (c) still
