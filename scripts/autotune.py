@@ -181,6 +181,8 @@ def run_trial(model: str, engine_id: str, binary: str, params: str, port: str,
         if not _wait_health(base, proc, load_timeout):
             out["error"] = "server did not become healthy"
             return out
+        # Free VRAM with the model loaded: the number that decides whether a config is at the edge.
+        out["free_mb_after_load"] = _free_mb()
         _post(base, {"messages": [{"role": "user", "content": "warmup"}], "max_tokens": 4,
                      "temperature": 0.0})
         texts = []
@@ -301,7 +303,8 @@ def main() -> int:
         row = {"trial": trial + 1, "cfg": cfg, "params": params,
                "ok": res.get("ok"), "median_ts": round(res.get("median", 0.0), 2),
                "samples": [round(t, 2) for t in res.get("ts", [])],
-               "looped": res.get("looped"), "error": res.get("error", "")}
+               "looped": res.get("looped"), "error": res.get("error", ""),
+               "free_mb_after_load": res.get("free_mb_after_load")}
         with log_path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(row, ensure_ascii=False) + "\n")
         print(f"  trial {trial + 1}: {cfg} -> "

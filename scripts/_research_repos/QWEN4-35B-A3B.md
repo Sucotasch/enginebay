@@ -720,3 +720,26 @@ can spend the whole allowance thinking.
 `scripts/test_qwen4_presets.py` guards all four: existence, the exact official values per mode,
 `--reasoning off` only in the llama.cpp non-thinking preset, no model paths, and no llama.cpp
 sampler spelling leaking into the seppia ones.
+
+### Measured expert-edge ladder at 128K (2026-12-14)
+
+llama.cpp b13171, our Q4_K_M, 128K, `-b 2048 -ub 1024`, q8_0 KV, PLE on CPU, 3 samples x 256 tokens
+at temperature 0, median; the autotuner (F7) drove the sweep:
+
+| `--n-cpu-moe` | median t/s | free after load |
+|---:|---:|---:|
+| 18 | **53.43** | ~560 (inferred: 17 has 63, one layer = 498 MB) |
+| 19 | 51.41 | - |
+| 20 | 49.06 | - |
+| 21 | 47.88 | - |
+| 22 | 45.75 (previous preset) | 745 MB (older record) |
+| 24 | 40.52 | - |
+| 17 | **17.95 (spill)** | 63 MB |
+| 16 | 15.72 | 99 MB |
+| 14 | 11.22 | 84 MB |
+| 12 | 8.90 | 113 MB |
+
+The cliff is exactly one expert layer wide, as the MoE campaign found on other models - but the
+edge sits lower here than the 600 MB rule predicted (the F4 planner proposed 20). Conclusion for
+presets: ship 18, and treat the planner as a conservative first guess that the autotuner refines.
+

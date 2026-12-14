@@ -290,7 +290,10 @@ wrong conclusions in one week (Inkling "16.5 vs 23", prefill "12.7 vs 27.8", v0.
   - Integration target that passed: **seppia** (GGUF-native, Windows sm_89 build, HTTP).
   - **seppia is integrated and verified (2026-12-13).** Qwen4-35B-A3B Q4_K_M on our card:
     **256K -> 68.11 t/s** decode (64.77/71.45), 2364 t/s prefill at 48.9K, 1.0 GB free;
-    128K -> 70.56 t/s, 2286 t/s at 24.5K. llama.cpp on the same file and context: 40.17 t/s.
+    128K -> 70.56 t/s, 2286 t/s at 24.5K. llama.cpp on the same file and context:
+    **53.43 t/s at `--n-cpu-moe 18`** (measured 2026-12-14; the older 40.17 was the
+    22-layer config). The expert edge is one layer wide: `17` spills to 17.95 t/s with
+    63 MB free, while 18/19/20/21/22 give 53.43/51.41/49.06/47.88/45.75.
     Gates all pass: needle 3/3 at 37.7K / 103.5K / 169.4K, QA **26/26** (math 10/10, code 6/6,
     mcq 10/10), deterministic at temp 0, 0 loops - `kv=seal2` (2-bit KV) did not cost quality.
     **`--drafter none` is the right default**: the in-file MTP head gives 74.4 t/s and the
@@ -432,6 +435,13 @@ Inputs and how they are obtained:
   raw shape would claim 5576 MB - the difference is exactly why the back-out exists.
 - **VRAM-edge law**: pick the **largest GPU expert share that still leaves >= 600 MB**
   (`FIT_RESERVE_MB`), with 512 MB compute slack (`FIT_BUFFER_MB`).
+
+**Correction, same day:** the autotuner (F7) measured the real edge on this model - 18 ->
+53.43 t/s, 17 -> 17.95 with only 63 MB free. So the plan's 20 was **two layers too
+conservative**: the 600 MB reserve is a safety rule from other models, and the
+record-based KV/non-expert back-out does not model actual residency exactly. The
+shipped presets now use 18 (the measured optimum). Use the planner for a first safe
+guess on an unmeasured model, then let `scripts/autotune.py` find the true edge.
 
 The plan for our Qwen4 at 128K: 21 GPU layers -> `--n-cpu-moe 20`, predicted free ~870 MB, and it
 states plainly that the measured config was `--n-cpu-moe 22` and that **20 is UNMEASURED - verify

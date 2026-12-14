@@ -10,7 +10,7 @@ not the code (their licences differ: Unsloth AGPL, Quartermaster MIT, giga-strat
 | # | Engine | Why it passes Rule 0 | What it brings | Steps |
 |---|---|---|---|---|
 | E1 | **seppia** — **DONE 2026-12-13** (v0.6.4, official Windows build) | reads GGUF directly (`serve <file.gguf> --quant kv=seal2 --embed-host --ctx N`) | GGUF-native, `--embed-host` = PLE in RAM at 0 GiB VRAM (our trick, built in), `--vram-budget` for 12/16 GiB, SealKV, 1M ctx, OpenAI + Anthropic endpoints, `warmup`/`doctor` | 1) take the Windows build (upstream 530 MB, or the fork's 606 MB with MSVC/CUDA-13.5 fixes); 2) `ENGINES` entry + `default_params`; 3) smoke test on OUR Q4 file at 64K (no conversion, by design); 4) measure decode/prefill vs llama.cpp; 5) preset with `--vram-budget 16gb` |
-| E2 | **atomic-engine** — **MEASURED 2026-12-14, not integrated** | drop-in `llama-server` binary (no conversion) | same CLI as our engines, drop-in for the existing presets | 1) confirm the Windows archive layout; 2) `ENGINES` entry with `classify()` like beellama; 3) run one of our existing MoE presets unchanged; 4) compare against the current engine on the same file |
+| E2 | **DONE 2026-12-14 (measured, not integrated, reasons in REVIEW §21)** - atomic-engine — **MEASURED 2026-12-14, not integrated** | drop-in `llama-server` binary (no conversion) | same CLI as our engines, drop-in for the existing presets | 1) confirm the Windows archive layout; 2) `ENGINES` entry with `classify()` like beellama; 3) run one of our existing MoE presets unchanged; 4) compare against the current engine on the same file |
 
 Test order: E1 smoke first (it is the one with a real capability gap — 16 GiB budget), E2 is
 cheap because it needs no new argv shape.
