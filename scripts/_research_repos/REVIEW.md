@@ -1322,3 +1322,41 @@ read `accept=1.04/rnd`, i.e. the draft head barely extends a window on this file
 `inkling2_loop`. That is a capability boundary, not a Rule 0 violation (no conversion, no
 copy), and the launcher now enforces it: `ENGINES["seppia"]["supported_arch"]` plus
 `engine_arch_supported()` checked before launch, with a dialog instead of a crash.
+
+## 21. atomic-engine measured: reads GGUF in place, but slower and without HTTP (2026-12-14)
+
+`AtomicBot-ai/atomic-engine` v0.1.66 (release `atomic-v0.1.66-r5`, 2026-12-09) ships one
+self-contained Windows CUDA 13 zip: `strata-poly.exe` (176 MB) + `cublas(64|Lt64)_13.dll`,
+`engine-component.json` (id `strata-engine`, archs sm_75/86/89/120, min driver 580.65).
+
+**It passes Rule 0.** Usage is `strata-poly --model FILE.gguf (--serve | --tokens ...)`: our
+`lmstudio` Q4_K_M runs **in place**, no conversion, no derived copy. Load 8-36 s depending on
+context, and it keeps **6272 of 10496 routed experts in VRAM (11.1 GiB)** on our 16 GB card.
+
+What it does well: its embedded MTP **actually drafts** - acceptance 101/106 at 8K, 105/130 at
+128K, 76/93 at 256K - which neither llama.cpp nor seppia achieves on this file (our in-file MTP
+head is a 7 MB stub). Automatic BasinKV INT8/QSA, FATTN/FDEC kernels, Horizon batching, adaptive
+VRAM and a built-in expert profile are all on by default.
+
+Measured decode (our Q4_K_M, short prompt, 250 generated tokens, same protocol as the others):
+
+| Engine | 8K | 128K | 256K | HTTP |
+|---|---:|---:|---:|---|
+| **atomic-engine** | 34.5 | **28.2** | **25.8** | **no** |
+| seppia v0.6.4 | - | **70.56** | **68.11** | yes |
+| llama.cpp b13171 | - | 40.17 | - | yes |
+
+Two blockers, both independent of speed:
+1. **No HTTP listener.** `--serve` is a stdio line protocol (`READY <ctx> stop`, `GEN <n> <opts>
+   <ids>`, `DONE ...`, `T <id>` lines). netstat shows zero sockets for the process; the repo's
+   docs say the management channel is owner-local IPC with "no HTTP listener", and the OpenAI/
+   Anthropic seams live in the Atomic Chat Node host. Our launcher needs an HTTP engine, so
+   integrating it would mean writing and maintaining a bridge process.
+2. **It only takes token IDs** (`--tokens ID,ID,...`), so any bridge would also have to own a
+   tokenizer - and the protocol's input is capped at 64 KiB, which rules out handing it a large
+   prompt in one line.
+
+**Verdict: not integrated.** It passes the file rule (worth recording - it proves a Strata-lineage
+engine *can* read GGUFs in place), but it is the slowest of the three on this box and costs a
+bridge plus a tokenizer. Kept as a watch item: if a later build grows an HTTP mode, the first
+thing to re-measure is 8K-128K decode against seppia.

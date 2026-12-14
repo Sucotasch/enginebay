@@ -280,8 +280,12 @@ wrong conclusions in one week (Inkling "16.5 vs 23", prefill "12.7 vs 27.8", v0.
   - **Strata fails Rule 0** (trunk view + pack + separate PLE shard = 33.9 GB of derived files
     for a 36.1 GB model) and was removed; measured 23.87-24.18 t/s at 64K against llama.cpp's
     38.65 on the same file - see `REVIEW.md` §19.
-  - Integration targets that pass: **seppia** (GGUF-native, Windows sm_89 build) and
-    **atomic-engine** (drop-in `llama-server`).
+  - **atomic-engine measured 2026-12-14 and NOT integrated** (details `REVIEW.md` §21):
+    `strata-poly.exe` reads a standard GGUF in place (Rule 0 passes) and its embedded MTP
+    really drafts (101/106 accepted at 8K), but it decodes 28.2 t/s at 128K and 25.8 at 256K
+    (seppia 70.56/68.11, llama.cpp 40.17) and its binary has **no HTTP listener** - `--serve`
+    is stdio with token-ID input and a 64 KiB cap, so it would need a bridge plus a tokenizer.
+  - Integration target that passed: **seppia** (GGUF-native, Windows sm_89 build, HTTP).
   - **seppia is integrated and verified (2026-12-13).** Qwen4-35B-A3B Q4_K_M on our card:
     **256K -> 68.11 t/s** decode (64.77/71.45), 2364 t/s prefill at 48.9K, 1.0 GB free;
     128K -> 70.56 t/s, 2286 t/s at 24.5K. llama.cpp on the same file and context: 40.17 t/s.
