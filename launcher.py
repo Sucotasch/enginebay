@@ -57,49 +57,92 @@ HERMES_HOME = find_hermes_home()
 HERMES_CONFIG = HERMES_HOME / "config.yaml" if HERMES_HOME else None
 
 # --- Auto-discover DeepSeek Harness ---
-def find_dsh_settings() -> Path | None:
-    p = Path.home() / ".dsh" / "settings.yaml"
-    return p if p.exists() else None
+def find_dsh_settings(home: Path | None = None) -> Path | None:
+    """The file DSH actually reads its providers from.
+
+    Older installs keep `~/.dsh/settings.yaml`; DSH NEXT keeps the profile in
+    `~/.dsh/profiles/<name>/cordis.patch.yml` (checked 2026-12-14: settings.yaml was absent
+    while the desktop profile carried `llm-pi-ai.providers.local_llama`). Prefer the desktop
+    profile, then any other, so a launch updates the file the app is really using.
+    """
+    home = (home or Path.home()) / ".dsh"
+    legacy = home / "settings.yaml"
+    if legacy.exists():
+        return legacy
+    desktop = home / "profiles" / "desktop" / "cordis.patch.yml"
+    if desktop.is_file():
+        return desktop
+    try:
+        for cand in sorted((home / "profiles").glob("*/cordis.patch.yml")):
+            if cand.is_file():
+                return cand
+    except OSError:
+        pass
+    return None
 
 
 DSH_SETTINGS = find_dsh_settings()
 
 
 def _dsh_upsert_local_llama(content: str, host: str, port: str) -> tuple[str, bool]:
-    """Insert or update the local_llama provider block in DSH settings.yaml text.
+    """Insert or update the local_llama provider block in DSH config text.
 
-    Returns (new_content, created). Only the local_llama block is touched —
-    all other providers and top-level keys stay byte-identical.
+    Returns (new_content, created). Only the local_llama block is touched - all other
+    providers and top-level keys stay byte-identical.
 
-    Block-boundary rule, shared with scripts/update_opencode_models.py:
-    upsert_opencode_free(). Same regex, same marker, but deliberately different
-    failure semantics — it raises on a missing marker, this one returns
-    (content, False) because the launcher must never crash on a user's file.
-    Keep the two regexes in sync by hand.
+    Indent-agnostic since 2026-12-14: DSH NEXT keeps the block at SIX spaces under
+    `llm-pi-ai: -> providers:` in `profiles/<name>/cordis.patch.yml`, while the old
+    `settings.yaml` used four. The block ends at the first non-comment line with less or equal
+    indentation, and the create path derives its indent from the `providers:` line, so neither
+    layout can be corrupted. Raises never: this one returns (content, False) on a missing
+    anchor, because the launcher must not crash on a user's file.
     """
-    # Update path: block exists → rewrite its baseURL port only.
-    block_re = re.compile(r"(    local_llama:.*?)(?=\n    \S|\n  \S|\Z)", re.DOTALL)
-    m = block_re.search(content)
-    if m:
-        block = m.group(1)
-        new_block = re.sub(r"(baseURL:\s*http://[^:]+):\d+", f"\\1:{port}", block, count=1)
-        if new_block != block:
-            return content[:m.start()] + new_block + content[m.end():], False
-        return content, False
+    lines = content.splitlines(keepends=True)
 
-    # Create path: no local_llama yet → insert under llm-pi-ai.providers.
-    marker = "llm-pi-ai:\n  providers:"
-    if marker not in content:
+    # Update path: rewrite the port inside an existing block.
+    for i, line in enumerate(lines):
+        if not re.match(r"^[ \t]*local_llama:[ \t]*\r?\n?$", line):
+            continue
+        indent = len(line) - len(line.lstrip(" \t"))
+        j = i + 1
+        while j < len(lines):
+            body = lines[j].rstrip("\r\n")
+            if body.strip() and not body.lstrip().startswith("#") \
+                    and (len(body) - len(body.lstrip(" \t"))) <= indent:
+                break
+            j += 1
+        block = "".join(lines[i:j])
+        new_block = re.sub(r"(baseURL:\s*http://[^:]+):\d+", rf"\1:{port}", block, count=1)
+        if new_block == block:
+            return content, False
+        return "".join(lines[:i]) + new_block + "".join(lines[j:]), False
+
+    # Create path: insert under llm-pi-ai -> providers, matching its child indent.
+    top = None
+    for i, line in enumerate(lines):
+        if re.match(r"^llm-pi-ai:[ \t]*\r?\n?$", line):
+            top = i
+            break
+    if top is None:
         return content, False
-    block = (
-        "\n    local_llama:\n"
-        f"      displayName: local-llama\n"
-        f"      api: openai-completions\n"
-        f"      baseURL: http://{host}:{port}/v1\n"
-        f"      models:\n"
-        f"        - id: Local Model"
-    )
-    return content.replace(marker, marker + block, 1), True
+    for j in range(top + 1, len(lines)):
+        body = lines[j].rstrip("\r\n")
+        if not body.strip():
+            continue
+        ind = len(body) - len(body.lstrip(" \t"))
+        if ind == 0:
+            break
+        if not re.match(r"^[ \t]*providers:[ \t]*$", body):
+            continue
+        pad = " " * (ind + 2)
+        block = (f"{pad}local_llama:\n"
+                 f"{pad}  displayName: local-llama\n"
+                 f"{pad}  api: openai-completions\n"
+                 f"{pad}  baseURL: http://{host}:{port}/v1\n"
+                 f"{pad}  models:\n"
+                 f"{pad}    - id: Local Model\n")
+        return "".join(lines[:j + 1]) + block + "".join(lines[j + 1:]), True
+    return content, False
 
 
 # ── Writing user-owned YAML configs (Hermes / DSH) ───────────────────────

@@ -337,10 +337,21 @@ wrong conclusions in one week (Inkling "16.5 vs 23", prefill "12.7 vs 27.8", v0.
 ## Client config sync (Hermes + DeepSeek Harness)
 
 The launcher writes a local provider into **both** `~/.hermes/config.yaml` (`local-llama`,
-`base_url`) and `~/.dsh/settings.yaml` (`local_llama` under `llm-pi-ai.providers`, `baseURL`)
-and keeps the port in sync on change. `_dsh_upsert_local_llama(content, host, port)` is a pure
-function — keep it that way. **Only the `local_llama` block is ever touched**; DSH's
-settings.yaml is user-owned, so keep `~/.dsh/settings.yaml.pre-*` backups when hand-editing.
+`base_url`) and the DSH config, and keeps the port in sync on change.
+`_dsh_upsert_local_llama(content, host, port)` is a pure function — keep it that way. **Only the
+`local_llama` block is ever touched**; the file is user-owned, so keep timestamped backups when
+hand-editing.
+
+**Where DSH actually lives (measured 2026-12-14, this install):** **not** `~/.dsh/settings.yaml`
+— that path does not exist here. DSH NEXT keeps providers in
+`~/.dsh/profiles/desktop/cordis.patch.yml`, with `local_llama:` at **six** spaces under
+`llm-pi-ai: -> providers:`. Consequences that were real bugs until this date: `find_dsh_settings()`
+returned None, so DSH sync never ran, and the block regex required four spaces, so a legacy file
+would also have been missed. `find_dsh_settings(home=None)` now tries `settings.yaml`, then
+`profiles/desktop/cordis.patch.yml`, then any `profiles/*/cordis.patch.yml`; the upsert is
+indent-agnostic (block ends at the first line with less-or-equal indent, create path derives its
+padding from the `providers:` line). `scripts/test_dsh_sync.py` pins both indents, the create
+path, the no-anchor case and idempotency.
 
 ## Prefix warmup (F1, shipped 2026-12-14)
 
@@ -362,6 +373,24 @@ the prefix be **parked once per launch**:
 `scripts/test_warmup.py` (no GPU) covers the payload shape (prefix as system, `cache_prompt`,
 one token, temperature 0, no model path), the empty/whitespace off switch, a successful post
 against a stub OpenAI server, and that a 500 or an unreachable host is reported rather than raised.
+
+## F2 doctor (shipped 2026-12-14)
+
+`python scripts/doctor.py [--releases] [--json]` — one health report, no model start. Checks:
+config (engine id known, `model_root` present, host/port sane), every engine's installed
+versions + newest executable + DLL/import health (`engine_diag.hint`, the same check a launch
+runs), live VRAM with a warning under 2 GB free, both client configs against the launcher's
+current `host:port`, presets (descriptions, no stored model paths, non-empty params), and free
+disk on the model root and project drive. `--releases` additionally asks GitHub for each engine's
+latest tag (rate limited, opt-in).
+
+Exit code is 1 only on a FAIL; warnings do not fail. Every check is a pure function taking injected
+data, which is what `scripts/test_doctor.py` exercises (unknown engine, missing root, bad port,
+empty descriptions, stored paths, unreadable JSON, stale clients, missing client files, and the
+summarize semantics) - no GPU and no live config needed.
+
+First thing it caught on this box: the DSH config path above, i.e. a client sync that had been
+silently doing nothing for this install.
 
 ## Git rules (user-mandated, 2026-10-10)
 
