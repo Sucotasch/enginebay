@@ -616,6 +616,32 @@ empty host; an empty key on loopback still allowed (the whole point); exposed ho
 key and allowed with one; a whitespace key counting as missing; and the three doctor statuses
 (OK/FAIL/WARN).
 
+## F10 Hugging Face hub cache as a model source (shipped 2026-12-14)
+
+Rule 0 is unchanged: nothing is copied and nothing is converted. HF already stores the standard
+GGUF at `hub/models--<org>--<repo>/snapshots/<commit>/<file>.gguf`, which is exactly the file the
+engines run in place - the launcher only had no way to see those paths.
+
+- `hf_cache_roots(env=None)`: `HF_HUB_CACHE`, then `HF_HOME/hub`, then `~/.cache/huggingface/hub`;
+  existing directories only, deduplicated. The list is **additive on purpose** - it is read-only
+  discovery, so the default cache stays visible when `HF_HOME` points elsewhere. Measured on this
+  box: a custom `D:\Works\taggui\Model\huggingface\hub` **and** the default, one GGUF found.
+- `scan_hf_cache(roots=None, max_files=1000)`: walks `models--*/snapshots/**/*.gguf`, parses the
+  repo (`models--org--repo` -> `org/repo`), tags entries `source="hf"`. **`blobs/` is never walked**
+  (content-addressed copies without names) and `datasets--*` is ignored.
+- `library_entries(root, include_hf=True)`: the model-root scan plus HF entries, de-duplicated by
+  normalised path, so a file visible through both sources appears once.
+- Library dialog: an "Include HF cache" checkbox (persisted as `library_include_hf`, default on)
+  merges the entries; HF rows are labelled `[HF] org/repo/file.gguf` and keep the same metadata,
+  size and fit-dot logic. Launching one uses the snapshot path directly.
+- Doctor: `hf.cache` reports how many GGUFs and GiB HF already holds ("used in place"), or SKIPs
+  when there is no cache.
+
+`scripts/test_hf_cache.py`: 18 checks - root precedence/dedup, nonexistent overrides ignored,
+snapshot files from two roots, `blobs/` and `datasets--*` excluded, repo parsing, `source` and size,
+`max_files`, a missing root returning nothing, `include_hf=False` listing only the model root, the
+merged list, single occurrence when the same path is reachable twice, and the doctor OK/SKIP states.
+
 ## F2 doctor (shipped 2026-12-14)
 
 `python scripts/doctor.py [--releases] [--json]` — one health report, no model start. Checks:

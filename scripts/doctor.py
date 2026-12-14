@@ -183,6 +183,20 @@ def check_presets(path: Path | None = None) -> list[Check]:
     return out
 
 
+# ── HF cache ─────────────────────────────────────────────────────────────────────────
+def check_hf_cache(roots=None) -> list[Check]:
+    """Informational: how many standard GGUFs HF already holds (used in place, never copied)."""
+    roots = roots if roots is not None else launcher.hf_cache_roots()
+    if not roots:
+        return [Check(SKIP, "hf.cache", "no HF hub cache found")]
+    entries = launcher.scan_hf_cache(roots)
+    if not entries:
+        return [Check(SKIP, "hf.cache", f"{len(roots)} HF root(s), no GGUF snapshots")]
+    total_gib = sum(e["size"] for e in entries) / 2**30
+    return [Check(OK, "hf.cache",
+                  f"{len(entries)} GGUFs ({total_gib:.1f} GiB) in {len(roots)} root(s), used in place")]
+
+
 # ── disk ─────────────────────────────────────────────────────────────────────────────
 def check_disk(cfg: dict, project: Path | None = None) -> list[Check]:
     project = project or REPO
@@ -241,6 +255,7 @@ def run_checks(cfg: dict | None = None, presets_path: Path | None = None,
     out += check_gpu()
     out += check_clients(cfg, home)
     out += check_presets(presets_path)
+    out += check_hf_cache()
     out += check_disk(cfg, project)
     if releases:
         out += check_releases()

@@ -1447,6 +1447,87 @@ def scan_library(root: Path) -> list[dict]:
     return out
 
 
+def hf_cache_roots(env: dict | None = None) -> list[Path]:
+    """Existing HF hub cache directories, in precedence order (deduplicated).
+
+    Honours HF_HUB_CACHE and HF_HOME, then the default `~/.cache/huggingface/hub`. Only real
+    directories are returned, so a scan never invents a path. The list is **additive on purpose**:
+    this is read-only discovery of model files, so a default cache stays visible even when HF_HOME
+    points elsewhere - unlike HF's own download location, which is exclusive.
+    """
+    env = env if env is not None else os.environ
+
+    def norm(x) -> str:
+        return os.path.normcase(os.path.abspath(str(x)))
+
+    cands: list[Path] = []
+    if env.get("HF_HUB_CACHE"):
+        cands.append(Path(env["HF_HUB_CACHE"]))
+    if env.get("HF_HOME"):
+        cands.append(Path(env["HF_HOME"]) / "hub")
+    cands.append(Path.home() / ".cache" / "huggingface" / "hub")
+    out, seen = [], set()
+    for c in cands:
+        key = norm(c)
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            if c.is_dir():
+                out.append(c)
+        except OSError:
+            continue
+    return out
+
+
+def scan_hf_cache(roots: list[Path] | None = None, max_files: int = 1000) -> list[dict]:
+    """GGUF files inside HF hub snapshots, tagged with their repo.
+
+    `blobs/` is deliberately not walked: those are content-addressed copies without names, and the
+    snapshot entries are the real files. Never raises.
+    """
+    out: list[dict] = []
+    for root in (roots if roots is not None else hf_cache_roots()):
+        try:
+            repo_dirs = sorted(Path(root).glob("models--*"))
+        except Exception:  # noqa: BLE001
+            continue
+        for repo_dir in repo_dirs:
+            repo = repo_dir.name[len("models--"):].replace("--", "/")
+            snapshots = repo_dir / "snapshots"
+            if not snapshots.is_dir():
+                continue
+            try:
+                files = sorted(snapshots.rglob("*.gguf"))
+            except Exception:  # noqa: BLE001
+                continue
+            for f in files:
+                try:
+                    st = f.stat()
+                except OSError:
+                    continue
+                out.append({"path": str(f), "size": st.st_size, "mtime": int(st.st_mtime),
+                            "repo": repo, "source": "hf"})
+                if len(out) >= max_files:
+                    return out
+    return out
+
+
+def library_entries(root: Path | None, include_hf: bool = True,
+                    hf_roots: list[Path] | None = None) -> list[dict]:
+    """Model-root files plus (optionally) HF cache files, de-duplicated by normalised path."""
+    entries = scan_library(root) if root else []
+    for e in entries:
+        e["source"] = "root"
+    if not include_hf:
+        return entries
+    known = {_norm_path(e["path"]) for e in entries}
+    for e in scan_hf_cache(hf_roots):
+        if _norm_path(e["path"]) not in known:
+            entries.append(e)
+    return entries
+
+
 def library_root_from_cfg(cfg: dict) -> str | None:
     """Configured root, or None when unset/missing — caller prompts."""
     r = cfg.get("model_root")
@@ -1750,6 +1831,12 @@ class ModelLibraryDialog(QDialog):
         self.search_ed.setPlaceholderText("Filter by name...")
         self.search_ed.textChanged.connect(self._refill)
 
+        self.hf_cb = QCheckBox("Include HF cache")
+        self.hf_cb.setToolTip("Hugging Face hub snapshots contain standard GGUFs; they are listed "
+                              "in place, never copied or converted.")
+        self.hf_cb.setChecked(bool(cfg.get("library_include_hf", True)))
+        self.hf_cb.toggled.connect(self._on_hf_toggled)
+
         self.list_w = QListWidget()
         self.list_w.itemDoubleClicked.connect(self._pick)
 
@@ -1778,6 +1865,7 @@ class ModelLibraryDialog(QDialog):
         top = QHBoxLayout()
         top.addWidget(QLabel("Root:"))
         top.addWidget(self.root_lbl, 1)
+        top.addWidget(self.hf_cb)
         lay.addLayout(top)
         lay.addWidget(self.search_ed)
         lay.addWidget(self.list_w, 1)
@@ -1822,7 +1910,9 @@ class ModelLibraryDialog(QDialog):
     def _cached_scan(self) -> dict[str, dict]:
         """The rglob walk, done once per dialog open instead of per keystroke."""
         if self._scan_cache is None:
-            self._scan_cache = {e.get("path"): e for e in scan_library(Path(self.root))}
+            self._scan_cache = {e.get("path"): e for e in
+                                library_entries(Path(self.root),
+                                                include_hf=self.hf_cb.isChecked())}
         return self._scan_cache
 
     def _cached_library(self) -> dict:
@@ -1830,6 +1920,15 @@ class ModelLibraryDialog(QDialog):
         if self._library_cache is None:
             self._library_cache = load_library_cache(self.cfg)
         return self._library_cache
+
+    def _on_hf_toggled(self, on: bool):
+        try:
+            self.cfg["library_include_hf"] = bool(on)
+            save_config(self.cfg)
+        except Exception:  # noqa: BLE001 - a preference write must never break the dialog
+            pass
+        self._invalidate()
+        self._refill()
 
     def _invalidate(self):
         """Drop the per-open caches (root changed, or an explicit Rescan)."""
@@ -1872,7 +1971,8 @@ class ModelLibraryDialog(QDialog):
         self._visible = []
         for e in self._entries:
             base = os.path.basename(e["path"])
-            if needle and needle not in base.lower():
+            label = (f"[HF] {e.get('repo', '')}/{base}" if e.get("source") == "hf" else base)
+            if needle and needle not in base.lower() and needle not in label.lower():
                 continue
             self._visible.append(e)
             need = library_entry_need_mb(e, self.records, load_library_cache(self.cfg),
@@ -1904,7 +2004,7 @@ class ModelLibraryDialog(QDialog):
             bits.append(f"{size_gb:.1f} GB")
             if e.get("stale") and not meta:
                 bits.append("(unindexed)")
-            self.list_w.addItem("  ".join(bits) + "  " + base)
+            self.list_w.addItem("  ".join(bits) + "  " + label)
         self.list_w.setCurrentRow(0)
         if total_mb:
             self.meta_lbl.setText(f"{len(self._entries)} models — GPU free {free_mb} of {total_mb} MB")
