@@ -282,9 +282,11 @@ wrong conclusions in one week (Inkling "16.5 vs 23", prefill "12.7 vs 27.8", v0.
     38.65 on the same file - see `REVIEW.md` §19.
   - **atomic-engine measured 2026-12-14 and NOT integrated** (details `REVIEW.md` §21):
     `strata-poly.exe` reads a standard GGUF in place (Rule 0 passes) and its embedded MTP
-    really drafts (101/106 accepted at 8K), but it decodes 28.2 t/s at 128K and 25.8 at 256K
-    (seppia 70.56/68.11, llama.cpp 40.17) and its binary has **no HTTP listener** - `--serve`
-    is stdio with token-ID input and a 64 KiB cap, so it would need a bridge plus a tokenizer.
+    really drafts (101/106 accepted at 8K), but with its own documented `--qwen4-cuda-fast`
+    it decodes 36.6 t/s at 128K (37.3 at 33K) - last of the three (seppia 70.56, llama.cpp
+    40.17) - and its binary has **no HTTP listener**: `--serve` is stdio with token-ID input
+    and a 64 KiB cap, while their HTTP server is `terminal/serve/server.py` tied to their
+    tokenizer/pack flow. Its 3x claim is for 2-bit PLE packs on 8-12 GB cards, not this case.
   - Integration target that passed: **seppia** (GGUF-native, Windows sm_89 build, HTTP).
   - **seppia is integrated and verified (2026-12-13).** Qwen4-35B-A3B Q4_K_M on our card:
     **256K -> 68.11 t/s** decode (64.77/71.45), 2364 t/s prefill at 48.9K, 1.0 GB free;

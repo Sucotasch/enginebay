@@ -1360,3 +1360,41 @@ Two blockers, both independent of speed:
 engine *can* read GGUFs in place), but it is the slowest of the three on this box and costs a
 bridge plus a tokenizer. Kept as a watch item: if a later build grows an HTTP mode, the first
 thing to re-measure is 8K-128K decode against seppia.
+
+### Correction, same day: the first atomic numbers were defaults, not their recipe
+
+I measured `strata-poly --serve --max-context N` and nothing else. Their documentation prescribes
+more, and it matters:
+
+- the README's engine example is `strata-poly --serve --model <gguf> --max-context 33792`;
+- `--qwen4-cuda-fast` selects the Qwen4 family and requests the embedded MTP;
+- their own HTTP flow is `terminal/serve/server.py` (Python, in the repo) on **127.0.0.1:8080**,
+  started by the setup wrappers (`START-HERE.bat --family qwen4-poly --model AD-IQ2_XS --context
+  33792 --yes`), and their bench client requires the **pack's tokenizer directory** plus server
+  and engine logs;
+- their primary target is a **2-bit PLE pack** (`AD-IQ2_XS-PLE`) on **8-12 GB** cards - the
+  "up to 3x faster than llama.cpp" claim lives on that hardware and those quants, not on our
+  16 GB card with a 4-bit single-file GGUF.
+
+Re-measured with their flag (same short prompt, 250 generated tokens):
+
+| Config (our Q4_K_M) | 33K | 128K |
+|---|---:|---:|
+| defaults | - | 28.2 |
+| **`--qwen4-cuda-fast`** | **37.3** | **36.6** |
+| `--qwen4-cuda-fast --vram-reserve-mib 256` | - | 33.7 |
+| `--qwen4-cuda-fast --threads 5` | - | 36.0 |
+
+For comparison on the same file and context: llama.cpp b13171 **40.17**, seppia v0.6.4 **70.56**.
+So the honest standing is "closest of the three to llama.cpp, still last", not the 28.2 first
+reported. Caveat kept in the verdict: their HTTP server and benchmark protocol were **not**
+exercised (it needs their tokenizer/pack layout), so a fully canonical run could differ - but the
+release still ships no HTTP listener, which is what blocks launcher integration.
+
+**Decision and cleanup (2026-12-14, user):** the project is dropped as a class, not only for this
+box. Its pitch is reachable only through low quants, short contexts and approximate attention -
+capability on paper, not quality. Removed `atomic-engine/` (0.67 GB of binaries) and its
+`.gitignore` rule; kept the research extracts next to this section (`_atomic_README.md`,
+`_atomic_BENCHMARK_PROTOCOL.md`, `_atomic_MANAGEMENT_PROTOCOL.md`, `_atomic_SPLIT_SERVE.md`,
+`_atomic_bench_server.py`) so the numbers above stay checkable. Do not re-download to re-measure
+without a new reason: correctness first, claims after.

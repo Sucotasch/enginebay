@@ -44,6 +44,3 @@ scripts/_research_moe/_router_test.log
 seppia/versions/
 seppia/_dl/
 seppia/*.log
-
-# atomic-engine binaries (measured, not integrated - re-download to re-test)
-atomic-engine/
