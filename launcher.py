@@ -957,6 +957,31 @@ def apply_fields(params: str, changes: dict) -> str:
     return " ".join(kept + additions)
 
 
+def is_loopback(host: str) -> bool:
+    """127.0.0.0/8, ::1 and localhost - the only addresses our local setups ever use."""
+    h = (host or "").strip().strip("[]").lower()
+    if not h:
+        return True        # the launcher falls back to HOST (loopback) for an empty field
+    if h in ("localhost", "::1", "0:0:0:0:0:0:0:1"):
+        return True
+    return bool(re.match(r"^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$", h))
+
+
+def host_policy_problem(host: str, api_key: str = "") -> str | None:
+    """Why this host must not be used, or None when it is fine.
+
+    Loopback is always fine (no key needed). A non-loopback bind without a key would expose the
+    model to the network with no auth, which is the one case worth blocking.
+    """
+    if is_loopback(host):
+        return None
+    if str(api_key or "").strip():
+        return None
+    return (f"Host {host!r} is not loopback. Binding beyond 127.0.0.1 exposes the model to the "
+            f"network, so an api_key is required: set \"api_key\" in launcher_config.json "
+            f"(or keep the host at 127.0.0.1 - our local setups need no key at all).")
+
+
 def engine_arch_supported(engine_id: str, model: str) -> tuple[bool, str, tuple[str, ...]]:
     """Does this engine implement the model's architecture?
 
@@ -3087,6 +3112,17 @@ class LLMLauncher(QMainWindow):
         if not Path(binary).exists():
             QMessageBox.warning(self, "Error", f"llama-server not found:\n{binary}")
             return
+
+        # F9: loopback needs nothing; an exposed bind without a key is refused.
+        api_key = str(self.cfg.get("api_key") or "").strip()
+        problem = host_policy_problem(host, api_key)
+        if problem:
+            self._log("Launch refused: " + problem)
+            QMessageBox.warning(self, "Host policy", problem)
+            return
+        if api_key and not is_loopback(host):
+            params = (params.rstrip() + f" --api-key {api_key}").strip()
+            self._log("Host policy: api_key passed to the engine - clients must send it too")
 
         # DLL sanity check: a missing load-time dependency makes the process
         # die instantly with 0xC0000135 and no output. Catch it before launch

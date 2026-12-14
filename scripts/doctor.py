@@ -59,10 +59,16 @@ def check_config(cfg: dict) -> list[Check]:
     port = str(cfg.get("port") or launcher.PORT)
     if not port.isdigit() or not (1 <= int(port) <= 65535):
         out.append(Check(FAIL, "config.port", f"not a port: {port!r}"))
-    elif host not in ("127.0.0.1", "localhost", "0.0.0.0"):
-        out.append(Check(WARN, "config.host", f"{host} - clients are configured for loopback"))
     else:
-        out.append(Check(OK, "config.host", f"{host}:{port}"))
+        key = str(cfg.get("api_key") or "").strip()
+        problem = launcher.host_policy_problem(host, key)
+        if problem:
+            out.append(Check(FAIL, "config.host", problem))
+        elif launcher.is_loopback(host):
+            out.append(Check(OK, "config.host", f"{host}:{port} (loopback - no key needed)"))
+        else:
+            out.append(Check(WARN, "config.host",
+                             f"{host}:{port} exposed with a key - clients must send it"))
     return out
 
 
