@@ -188,6 +188,7 @@ def main() -> int:
             scratch_cfg.unlink(missing_ok=True)
     finally:
         shutil.rmtree(root, ignore_errors=True)
+        shutil.rmtree(HERE / "_libtest_hf", ignore_errors=True)
 
 
 if __name__ == "__main__":

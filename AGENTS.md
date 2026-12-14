@@ -239,6 +239,7 @@ wrong conclusions in one week (Inkling "16.5 vs 23", prefill "12.7 vs 27.8", v0.
   "collapse" run had started seconds after a kill. Before each launch wait until the PID is
   gone AND free VRAM is back to its baseline (≥15 GB on an empty card), then start. This,
   not the engine, is what made a 100×-tested preset look unstable.
+- **Live stop uses no pipes, and live tests must pick the engine before the binary.** Two real findings from the 2026-12-14 live runs. (1) `_stop_server` ran `taskkill` with `capture_output=True`; under the sandbox that spawn fails with EPERM, so Stop left a 15 GB server alive until the launcher process died. It now uses `stdout/stderr=DEVNULL`, and if `taskkill` still cannot run it falls back to `proc.kill()` on our own child - measured: free VRAM 231 MB -> 15 662 MB after stop. (2) `test_vram_e2e.py` set a beellama binary while the engine combo still said llama.cpp; the launcher correctly repointed it to llama.cpp, which then exited 1 on `kvarn5` and never became ready. The test now selects `beellama.cpp` first (the user-facing rule too: the engine selects the binary, not the other way round).
 - **A browser caches the previous engine's web UI on the same host:port.** Switching from
   llama.cpp/beellama to seppia on 8888 and reloading normally keeps the OLD page, whose JS asks
   llama.cpp-specific endpoints (`GET /props`); seppia answers 404 and the page shows

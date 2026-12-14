@@ -3072,18 +3072,16 @@ class LLMLauncher(QMainWindow):
                     self._log("Drain timed out - stopping anyway")
             for _ in range(5):
                 try:
+                    # No pipes here: capturing a child's output fails with EPERM under the
+                    # sandbox (and buys nothing - only the return code matters, locale-safe).
                     r = subprocess.run(
                         f"taskkill /F /T /PID {proc.pid}",
-                        shell=True, capture_output=True, timeout=5,
+                        shell=True, stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL, timeout=5,
                     )
                 except Exception:
-                    break  # taskkill itself failed (timeout etc.) — stop here
-                # Success, or the PID is already gone → nothing left to kill.
-                err = r.stderr.lower()
-                # No locale-specific stderr match: taskkill writes OEM-codepage
-                # bytes, so this UTF-8 literal never matched on any locale
-                # (Audit.md F-14). returncode 0 plus the poll check below suffice.
-                if r.returncode == 0 or b"not found" in err:
+                    break  # taskkill itself failed (timeout etc.) — fall through to the kill
+                if r.returncode == 0:  # success, or the PID was already gone
                     break
                 try:
                     proc.poll()
@@ -3093,7 +3091,12 @@ class LLMLauncher(QMainWindow):
                     pass
                 time.sleep(0.5)
             try:
-                proc.poll()
+                if proc.poll() is None:
+                    # taskkill could not run (sandbox policy, missing tool): stop our own child
+                    # rather than leave a 15 GB server alive as "stopped".
+                    proc.kill()
+                    proc.wait(timeout=10)
+                    self._log("Stop: taskkill unavailable - terminated the launcher's own process")
             except Exception:
                 pass
         self.process = None
