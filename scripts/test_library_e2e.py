@@ -65,8 +65,8 @@ def main() -> int:
         # with the temp-root library (this is how test cache contaminated the
         # user's config once). Point CONFIG_FILE at a scratch file instead.
         real_config_file = launcher.CONFIG_FILE
-        real_hf_roots = launcher.hf_cache_roots
-        launcher.hf_cache_roots = lambda env=None: []
+        real_hf_roots = launcher.engine_core.hf_cache_roots
+        launcher.engine_core.hf_cache_roots = lambda env=None: []
         scratch_cfg = HERE / "_libtest_tmp_config.json"
         launcher.CONFIG_FILE = scratch_cfg
         try:
@@ -132,15 +132,15 @@ def main() -> int:
             # mismatch made every open re-walk the tree and re-read all headers.
             def open_and_count(root_cfg):
                 counts = {"scan": 0, "meta": 0}
-                _scan, _meta = launcher.scan_library, launcher.diag.gguf_metadata
-                launcher.scan_library = lambda r: (
+                _scan, _meta = launcher.engine_core.scan_library, launcher.diag.gguf_metadata
+                launcher.engine_core.scan_library = lambda r: (
                     counts.__setitem__("scan", counts["scan"] + 1), _scan(r))[1]
                 launcher.diag.gguf_metadata = lambda p: (
                     counts.__setitem__("meta", counts["meta"] + 1), _meta(p))[1]
                 try:
                     launcher.ModelLibraryDialog(root_cfg, records)
                 finally:
-                    launcher.scan_library, launcher.diag.gguf_metadata = _scan, _meta
+                    launcher.engine_core.scan_library, launcher.diag.gguf_metadata = _scan, _meta
                 return counts
 
             warm = open_and_count(cfg)
@@ -169,7 +169,7 @@ def main() -> int:
             shutil.rmtree(HERE / "_libtest_hf", ignore_errors=True)
             hub.mkdir(parents=True)
             (hub / "hf.gguf").write_bytes(b"GGUF" + b"h" * 32)
-            launcher.hf_cache_roots = lambda env=None: [HERE / "_libtest_hf"]
+            launcher.engine_core.hf_cache_roots = lambda env=None: [HERE / "_libtest_hf"]
             cfg2 = {"model_root": str(root), "library": {}}
             dlg2 = launcher.ModelLibraryDialog(cfg2, records)
             labels = [dlg2.list_w.item(i).text() for i in range(dlg2.list_w.count())]
@@ -178,12 +178,12 @@ def main() -> int:
             labels = [dlg2.list_w.item(i).text() for i in range(dlg2.list_w.count())]
             assert any("[HF]" in s for s in labels), f"HF entry lost after Rescan: {labels}"
             dlg2.close()
-            launcher.hf_cache_roots = lambda env=None: []
+            launcher.engine_core.hf_cache_roots = lambda env=None: []
 
             print("ALL OK")
             return 0
         finally:
-            launcher.hf_cache_roots = real_hf_roots
+            launcher.engine_core.hf_cache_roots = real_hf_roots
             launcher.CONFIG_FILE = real_config_file
             scratch_cfg.unlink(missing_ok=True)
     finally:

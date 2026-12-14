@@ -10,9 +10,12 @@ forks and **seppia** (its own `serve <model> --port N` shape) — behind one Ope
 
 ## Architecture (read before editing)
 
-- **`launcher.py` (2.5k lines) is the whole app**: GUI (`LLMLauncher`, `ModelLibraryDialog`),
-  engine registry, presets, VRAM guard, version downloader, client-config sync. Single file
-  by design — don't split it without a reason.
+- **`launcher.py` (GUI) + `scripts/engine_core.py` (pure logic)**: `launcher.py` keeps the window,
+  dialogs, engine registry, presets, VRAM guard, downloader and client-config sync;
+  `engine_core.py` holds the Qt-free half - params parsing, context/KV planning, the VRAM-record
+  key, the server-pool registry, the HF cache scan, host policy and the warmup payload. The
+  launcher re-exports every name, so the GUI and the tests keep one API. `engine_core` can be
+  imported without Qt (`import engine_core` with `scripts/` on `sys.path`).
 - **`scripts/engine_diag.py`** = portable helpers, also a CLI:
   `python scripts/engine_diag.py check <exe>` (PE import walk → missing-DLL report),
   `vram` (PDH+DXGI free VRAM + per-process holders), `gguf <file>` (arch/ctx/blocks/MoE
@@ -713,11 +716,15 @@ all four dialogs, scenario harness green (ctx-size, KV refusal, api-key, HF resc
 LRU, warmup, failed-trial), library scan 400 files in ~45 ms, doctor `OK 15 / FAIL 0`, live seppia
 E2E `ALL OK` (`/health` 28 s, chat answered), 13 test scripts with 0 live-config writes.
 
-Remaining structural debt (deliberate, not fixed here): `launcher.py` is now ~4.1k lines. The pure
-logic added by F3-F10 (params parsing, ctx/KV planning, pool registry, HF scanning) could move to a
-`scripts/engine_core.py` with launcher re-exports, which would cut the GUI file by ~700 lines and
-let tests import the logic without Qt. That is a mechanical refactor with a real regression surface;
-it should be its own change, not part of an audit fix.
+**Structural debt paid (same day).** The pure logic was extracted into `scripts/engine_core.py`:
+38 functions and 14 constants, 795 lines, no Qt import. `launcher.py` dropped from 4 108 to 3 446
+lines and re-exports every moved name, so the GUI and all tests keep the same surface. The only
+semantic consequence: monkeypatching `launcher.hf_cache_roots`/`launcher.scan_library` no longer
+reaches the core internals - `test_library_e2e.py` now patches `launcher.engine_core.*`, and any
+future test that needs to intercept those calls must do the same. Verified after the move: the full
+unit suite (23 scripts) green, GUI offscreen with all four dialogs and the new buttons, scenario
+checks (ctx-size, fit without KV, api-key, log redaction, HF rescan), library scan 400 files in
+45 ms, doctor `OK 15 / FAIL 0`, live seppia E2E `ALL OK`.
 
 ## Git rules (user-mandated, 2026-10-10)
 
