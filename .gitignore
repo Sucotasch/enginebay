@@ -44,3 +44,6 @@ scripts/_research_moe/_router_test.log
 seppia/versions/
 seppia/_dl/
 seppia/*.log
+
+# launcher pool registry (machine-local: pids/models of running servers)
+launcher_pool.json

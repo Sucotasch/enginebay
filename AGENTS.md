@@ -456,6 +456,39 @@ edge-law ncmoe, the reserve respected, batch options applied per architecture, u
 preserved, the UNMEASURED label, a matching measured config producing no warning, seppia and dense
 boundaries, and a quiet refusal on an unreadable layout.
 
+## F5 multi-model LRU (shipped 2026-12-14)
+
+One launcher runs one server, but this box may have several launchers (8080 + 8888). F5 gives them
+a **shared, git-ignored registry** and an eviction policy so a new model does not have to be refused
+because an old one is still resident.
+
+- `launcher_pool.json`: `{"servers": {"<pid>": {pid, model, engine, host, port, need_mb, started}}}`.
+  A launcher registers right after a successful spawn (`_pool_register_self`) and unregisters on
+  stop, on spontaneous exit, and on the next read of a dead PID (`prune_pool` uses
+  `OpenProcess` + `GetExitCodeProcess == STILL_ACTIVE`).
+- **Policy** (`plan_evictions`): free until `free + freed >= need + 1024 MB` (`POOL_EVICT_MARGIN_MB`),
+  **oldest `started` first**, stopping only as many as needed. If even stopping everything cannot
+  reach the target the list is returned anyway and the dialog says "NOT enough even then" - the user
+  decides, nothing is killed silently.
+- **Safety** (`terminate_engine_pid`): a PID is stopped only after `QueryFullProcessImageNameW`
+  shows one of our engine images (case-insensitive `llama-server.exe` / `seppia.exe`). An unreadable
+  image or a foreign process is refused with the reason, never "killed just in case".
+- The guard calls `_evict_for(need_mb)` before its measured/estimate verdict when
+  `free < need + 1024`; an accepted eviction waits (bounded, 10 x 0.5 s with `processEvents`) for
+  WDDM to release the VRAM - the same lag documented under "never start the next server within
+  seconds of killing the previous one" - then re-snapshots free VRAM and continues the normal path.
+
+Boundaries: this is **eviction, not serving**. Routing several models behind one base URL is the
+engines' own router (`--models-dir`/`--models-max`, upstream/beellama only, see the router section);
+ik_llama and seppia have none, and the launcher still runs one model at a time. F5 removes the
+"VRAM is taken by an idle model" dead end and makes the 8080/8888 split usable without manual
+hunting.
+
+`scripts/test_pool_lru.py`: 14 checks - the 1 GiB margin in the target, oldest-first order, stopping
+only as many as needed, the impossible-target case returning every candidate, prune dropping dead
+PIDs only, the registry round-trip, and termination refusing a foreign image, matching a case-
+insensitive engine name, and refusing an unreadable image.
+
 ## F2 doctor (shipped 2026-12-14)
 
 `python scripts/doctor.py [--releases] [--json]` — one health report, no model start. Checks:

@@ -28,11 +28,141 @@ from PyQt6.QtWidgets import (
     QAbstractItemView,
 )
 
+def _pid_alive(pid: int) -> bool:
+    """Windows: process still running (OpenProcess + GetExitCodeProcess == STILL_ACTIVE)."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        k32 = ctypes.windll.kernel32
+        k32.OpenProcess.restype = wintypes.HANDLE
+        h = k32.OpenProcess(0x1000, False, int(pid))     # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return False
+        try:
+            code = wintypes.DWORD()
+            ok = k32.GetExitCodeProcess(h, ctypes.byref(code))
+            return bool(ok) and code.value == 259        # STILL_ACTIVE
+        finally:
+            k32.CloseHandle(h)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _pid_name(pid: int) -> str:
+    """Executable image name of a pid, or '' when it cannot be read."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        k32 = ctypes.windll.kernel32
+        k32.OpenProcess.restype = wintypes.HANDLE
+        h = k32.OpenProcess(0x1000, False, int(pid))
+        if not h:
+            return ""
+        try:
+            buf = ctypes.create_unicode_buffer(32768)
+            size = wintypes.DWORD(len(buf))
+            if not k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
+                return ""
+            return str(buf.value).replace("/", "\\").split("\\")[-1].lower()
+        finally:
+            k32.CloseHandle(h)
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def load_pool(path: Path | None = None) -> dict:
+    """The registry, pruned of dead PIDs. Never raises."""
+    path = path or POOL_FILE
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return {"servers": {}}
+    if not isinstance(data, dict) or not isinstance(data.get("servers"), dict):
+        return {"servers": {}}
+    return prune_pool(data)
+
+
+def prune_pool(pool: dict, alive=_pid_alive) -> dict:
+    servers = {}
+    for key, entry in (pool.get("servers") or {}).items():
+        try:
+            pid = int(entry.get("pid", key))
+        except Exception:  # noqa: BLE001
+            continue
+        if alive(pid):
+            servers[str(pid)] = dict(entry, pid=pid)
+    return {"servers": servers}
+
+
+def save_pool(pool: dict, path: Path | None = None) -> None:
+    path = path or POOL_FILE
+    try:
+        path.write_text(json.dumps(pool, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    except Exception:  # noqa: BLE001 - a pool write must never break a launch
+        pass
+
+
+def pool_register(entry: dict, path: Path | None = None) -> dict:
+    pool = load_pool(path)
+    pool["servers"][str(entry["pid"])] = entry
+    save_pool(pool, path)
+    return pool
+
+
+def pool_unregister(pid: int, path: Path | None = None) -> dict:
+    pool = load_pool(path)
+    pool["servers"].pop(str(pid), None)
+    save_pool(pool, path)
+    return pool
+
+
+def plan_evictions(need_mb: int, free_mb: int, servers: list[dict],
+                   margin_mb: int | None = None) -> list[dict]:
+    """Oldest-first servers to stop so that `free + freed >= need + margin`.
+
+    Returns [] when the current free VRAM already suffices, and the whole list when even stopping
+    everything cannot reach the target (the caller then says so instead of stopping for nothing).
+    """
+    target = int(need_mb) + int(POOL_EVICT_MARGIN_MB if margin_mb is None else margin_mb)
+    if free_mb >= target:
+        return []
+    ordered = sorted(servers, key=lambda s: str(s.get("started") or ""))
+    chosen, total = [], int(free_mb)
+    for s in ordered:
+        chosen.append(s)
+        total += int(s.get("need_mb") or 0)
+        if total >= target:
+            return chosen
+    return chosen
+
+
+def terminate_engine_pid(pid: int, allowed_names, name_lookup=_pid_name, kill=None) -> tuple[bool, str]:
+    """Stop a PID only when its image is one of our engines. Returns (ok, detail)."""
+    name = str(name_lookup(pid) or "").lower()
+    allowed = {str(n).lower() for n in allowed_names}
+    if not name:
+        return False, "cannot read the process image"
+    if name not in allowed:
+        return False, f"refusing: {name} is not an engine binary"
+    try:
+        import os
+        (kill or (lambda p: os.kill(p, 9)))(pid)
+        return True, f"stopped {name} (pid {pid})"
+    except Exception as e:  # noqa: BLE001
+        return False, f"{type(e).__name__}: {str(e)[:60]}"
+
+
 # --- Paths ---
 SCRIPT_DIR = Path(__file__).parent
 CONFIG_FILE = SCRIPT_DIR / "launcher_config.json"
 HISTORY_FILE = SCRIPT_DIR / "launcher_history.json"
 PRESETS_FILE = SCRIPT_DIR / "launcher_presets.json"
+
+# F5 pool: which launcher-started servers exist, so the oldest can be evicted.
+POOL_FILE = SCRIPT_DIR / "launcher_pool.json"
+POOL_EVICT_MARGIN_MB = 1024     # F5: one GiB of slack over the new model's need
 
 # Engine diagnostics (DLL check + VRAM reading), optional import.
 try:
@@ -2096,6 +2226,68 @@ class LLMLauncher(QMainWindow):
             self.model_entry.setText(path)
             save_history(path, self.history)
 
+    def _pool_entry(self, pid: int, model: str, params: str, host: str, port: str) -> dict:
+        need, _measured = self._vram_need_mb(model, self._current_engine_id(), params)
+        return {"pid": pid, "model": os.path.basename(model),
+                "engine": self._current_engine_id(), "host": host, "port": port,
+                "need_mb": int(need or 0),
+                "started": time.strftime("%Y-%m-%d %H:%M:%S")}
+
+    def _pool_register_self(self, model: str, params: str, host: str, port: str) -> None:
+        try:
+            if self.process is not None and self.process.pid:
+                pool_register(self._pool_entry(self.process.pid, model, params, host, port))
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _pool_unregister_self(self) -> None:
+        try:
+            if self.process is not None and self.process.pid:
+                pool_unregister(self.process.pid)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _evict_for(self, need_mb: int) -> None:
+        """F5: offer to stop the oldest pool members until 1 GiB over `need_mb` is free."""
+        try:
+            pool = load_pool()
+            mine = str(self.process.pid) if self.process is not None else ""
+            others = [s for s in pool["servers"].values() if str(s.get("pid")) != mine]
+            if not others:
+                return
+            free_mb = int((diag.vram_snapshot() or {}).get("free_mb") or 0)
+            victims = plan_evictions(need_mb, free_mb, others)
+            if not victims:
+                return
+            reachable = free_mb + sum(int(v.get("need_mb") or 0) for v in victims)
+            names = [v.get("model") or "?" for v in victims]
+            verdict = ("enough" if reachable >= need_mb + POOL_EVICT_MARGIN_MB
+                       else "NOT enough even then")
+            ret = QMessageBox.question(
+                self, "Free VRAM (LRU)",
+                f"VRAM is short: need ~{need_mb} MB, free {free_mb} MB "
+                f"(margin {POOL_EVICT_MARGIN_MB} MB).\n\n"
+                f"Stop these older launcher servers?\n  " + "\n  ".join(names) +
+                f"\n\nAfter stopping: ~{reachable} MB free - {verdict}.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+            if ret != QMessageBox.StandardButton.Yes:
+                return
+            allowed = {e.get("exe_name", "llama-server.exe") for e in ENGINES.values()} | {"seppia.exe"}
+            for v in victims:
+                ok, detail = terminate_engine_pid(int(v["pid"]), allowed)
+                self._log(f"LRU: {detail}")
+                if ok:
+                    pool_unregister(int(v["pid"]))
+            # VRAM is released by WDDM after the process dies; wait a bounded moment for it.
+            for _ in range(20):
+                if int((diag.vram_snapshot() or {}).get("free_mb") or 0) >= \
+                        need_mb + POOL_EVICT_MARGIN_MB:
+                    break
+                QApplication.processEvents()
+                time.sleep(0.5)
+        except Exception as e:  # noqa: BLE001 - eviction is an offer, never a launch blocker
+            self._log(f"LRU check skipped: {type(e).__name__}: {str(e)[:60]}")
+
     def _open_fit_planner(self):
         """F4: size the expert split and batch options for the chosen context."""
         model = self.model_entry.text().strip()
@@ -2816,6 +3008,7 @@ class LLMLauncher(QMainWindow):
             "warmup_text": self.warm_entry.text().strip() if hasattr(self, "warm_entry") else "",
         })
         save_history(model, self.history)
+        self._pool_register_self(model, params, host, port)
 
         self.start_btn.setEnabled(False)
         self.stop_btn.setEnabled(True)
@@ -2870,6 +3063,14 @@ class LLMLauncher(QMainWindow):
         need_mb, measured = self._vram_need_mb(model, self._current_engine_id(), params)
         if not need_mb:
             return "ok", params
+        # F5: if the pool holds older servers and free VRAM is short, offer to evict the oldest
+        # before refusing/whining. An accepted eviction re-measures `free_mb` below.
+        if free_mb < need_mb + POOL_EVICT_MARGIN_MB:
+            self._evict_for(need_mb)
+            try:
+                free_mb = int(diag.vram_snapshot().get("free_mb") or 0)
+            except Exception:  # noqa: BLE001
+                pass
 
         # MoE advisory: file size ≫ GPU, but the model is RUNNABLE with
         # expert offload. Fit dots/records don't apply the usual way — warn
@@ -3165,6 +3366,7 @@ class LLMLauncher(QMainWindow):
         handle to confirm the process actually exited before declaring stop.
         """
         proc = self.process
+        self._pool_unregister_self()
         if proc and proc.pid:
             # Drain first (up to 20 s): killing a server mid-prefill has faulted
             # GPU drivers. We cannot abort a request we did not proxy, so wait for
@@ -3274,6 +3476,7 @@ class LLMLauncher(QMainWindow):
 
     def _on_process_exit(self):
         exited_before_ready = bool(self._launch_model and not self._server_ready)
+        self._pool_unregister_self()
         self.process = None
         self.start_btn.setEnabled(True)
         self.stop_btn.setEnabled(False)
