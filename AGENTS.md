@@ -42,7 +42,8 @@ set QT_QPA_PLATFORM=offscreen && python scripts/test_library_e2e.py
 - Offscreen, no GPU, no server — run these too (`test_no_live_writes.py` watches all of them for
   live-config writes): `test_config_persistence.py`, `test_engine_diag.py`, `test_gguf_meta.py`,
   `test_gguf_moe.py`, `test_health_timer.py`, `test_job_tree.py`, `test_pure_helpers.py`,
-  `test_release_tools.py`, `test_smoke_exit.py`.
+  `test_release_tools.py` (needs PyYAML - the profile writer it exercises requires it, so run
+  it with the system Python like `test_pure_helpers.py`), `test_smoke_exit.py`.
   `test_job_tree.py` spawns its own children and hard-kills them (negative control included) — it
   needs neither the GPU nor `model_root`. `test_smoke_exit.py` runs the real `smoke_test.py` against
   a stub OpenAI server on a loopback port (no llama-server needed).

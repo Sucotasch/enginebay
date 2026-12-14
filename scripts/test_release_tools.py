@@ -23,6 +23,7 @@ sys.path.insert(0, str(REPO / "scripts"))
 
 import package_release  # noqa: E402
 import update_opencode_models as ocm  # noqa: E402
+import yaml  # noqa: E402
 
 fails: list[str] = []
 
@@ -72,27 +73,54 @@ def main() -> int:
         check("[structural] the commit literal is gone from package_release.py",
               "versions\" / \"15dddc6" not in src_pr)
 
-        # ── F-16: opencode settings writer ──────────────────────────────
-        sample = "llm-pi-ai:\n  providers:\n    other:\n      api: openai\n"
-        new, changed = ocm.upsert_opencode_free(sample, ["a-free", "b-free"])
-        check("block inserted under the provider section", changed and "a-free" in new)
+        # ── F-16: opencode profile writer (patch-array format) ───────────────
+        patch_sample = (
+            "- id: llm-pi-ai\n"
+            '  name: "@deepseek-ai/dsh-llm-pi-ai"\n'
+            "  config:\n"
+            "    providers:\n"
+            "      opencode_free:\n"
+            "        displayName: OpenCode Free\n"
+            "        api: openai-completions\n"
+            "        baseURL: https://opencode.ai/zen/v1\n"
+            "        models:\n"
+            "          - id: old-free\n"
+            "      zyloo:\n"
+            "        displayName: zyloo\n"
+            "        models:\n"
+            "          - id: zyloo/gpt-4o-mini-free\n"
+            "- id: other\n"
+            "  name: other-plugin\n"
+        )
+        old_doc = yaml.safe_load(patch_sample)
+        new, changed = ocm.upsert_opencode_free(patch_sample, ["a-free", "b-free"])
+        check("opencode_free models replaced", changed and "a-free" in new and "old-free" not in new)
+        check("neighbour provider untouched", "zyloo/gpt-4o-mini-free" in new)
+        check("other patch entry untouched", "other-plugin" in new)
+        ocm.validate_patch(old_doc, new, ["a-free", "b-free"])
+        print("PASS validate_patch accepted the rewritten profile")
         check("idempotent second pass", ocm.upsert_opencode_free(new, ["a-free", "b-free"])[1] is False)
-        ocm.validate_yaml(new)
-        print("PASS validate_yaml accepted the generated block")
 
         try:
-            ocm.validate_yaml("a: [1,\n")
-            check("invalid YAML rejected", False, "no exception raised")
+            tampered = new.replace("zyloo/gpt-4o-mini-free", "zyloo/OTHER")
+            ocm.validate_patch(old_doc, tampered, ["a-free", "b-free"])
+            check("tampering outside the model list rejected", False, "no exception")
         except RuntimeError as e:
-            check("invalid YAML rejected", "invalid YAML" in str(e), str(e))
+            check("tampering outside the model list rejected", "outside" in str(e), str(e))
+
+        try:
+            ocm.validate_patch(old_doc, new, ["only-one-free"])
+            check("model-list mismatch rejected", False, "no exception")
+        except RuntimeError as e:
+            check("model-list mismatch rejected", "mismatch" in str(e), str(e))
 
         saved = sys.modules.get("yaml", "<absent>")
         try:
             sys.modules["yaml"] = None          # makes `import yaml` raise ImportError
             try:
-                ocm.validate_yaml("a: 1\n")
+                ocm._require_yaml()
                 check("missing PyYAML is a hard error, not a silent skip", False,
-                      "validate_yaml returned normally")
+                      "_require_yaml returned normally")
             except RuntimeError as e:
                 check("missing PyYAML is a hard error, not a silent skip",
                       "pyyaml" in str(e).lower(), str(e))
