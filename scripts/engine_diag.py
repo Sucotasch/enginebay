@@ -437,6 +437,21 @@ class DxgiAdapter:
             pass  # DXGI enumeration best-effort; total falls back to PDH or None
 
 
+def _max_luid_mb(items) -> int:
+    """Largest per-LUID sum of a GPU Adapter Memory counter, in MB.
+
+    A counter may surface on several mirror LUIDs; summing per LUID and taking the maximum is what
+    the existing Dedicated Usage path did inline. Shared by usage/shared/committed.
+    """
+    per_luid: dict[int, float] = {}
+    for name, val in items or []:
+        luid = _parse_luid(name)
+        if luid is None or not isinstance(val, (int, float)) or val <= 0:
+            continue
+        per_luid[luid] = per_luid.get(luid, 0.0) + float(val)
+    return max((int(v / (1024 * 1024)) for v in per_luid.values()), default=0)
+
+
 def vram_snapshot(timeout: float = 2.0) -> dict:
     """Return a VRAM snapshot dict; never raises.
 
@@ -445,26 +460,36 @@ def vram_snapshot(timeout: float = 2.0) -> dict:
       total_mb  int|None
       used_mb   int|None   (system-wide PDH Dedicated Usage)
       free_mb   int|None   (total − used, when both known)
+      shared_mb int|None   (PDH Shared Usage: host/PCIe spill)
+      committed_mb int|None (PDH Total Committed)
       holders   list[(pid:int, name:str, mb:int)] — top per-process VRAM users
       source    str        'pdh+dxgi' | 'pdh' | 'dxgi' | 'none'
     """
     import time as _t
 
     result: dict = {"ok": False, "total_mb": None, "used_mb": None,
-                    "free_mb": None, "holders": [], "source": "none"}
+                    "free_mb": None, "holders": [], "source": "none",
+                    "shared_mb": None, "committed_mb": None}
     used_counter = None
     proc_counter = None
     try:
         used_counter = _PdhCounter(r"\GPU Adapter Memory(*)\Dedicated Usage")
-        used_items = used_counter.items()
-        # Sum per adapter LUID; adapter memory may surface on any mirror LUID.
+        used_items = list(used_counter.items())
+        used_mb = _max_luid_mb(used_items)
+        # per-LUID byte totals, reused below to match the PDH adapter with its DXGI twin
         per_luid: dict[int, float] = {}
         for name, val in used_items:
             luid = _parse_luid(name)
-            if luid is None:
-                continue
-            per_luid[luid] = per_luid.get(luid, 0.0) + val
-        used_mb = max((int(v / (1024 * 1024)) for v in per_luid.values()), default=0)
+            if luid is not None and isinstance(val, (int, float)) and val > 0:
+                per_luid[luid] = per_luid.get(luid, 0.0) + float(val)
+        # Shared (host/PCIe spill) and total committed: the shared number is the direct signal of
+        # the VRAM-edge law - when experts no longer fit in dedicated memory it climbs.
+        for key, path in (("shared_mb", r"\GPU Adapter Memory(*)\Shared Usage"),
+                          ("committed_mb", r"\GPU Adapter Memory(*)\Total Committed")):
+            try:
+                result[key] = _max_luid_mb(_PdhCounter(path).items()) or None
+            except Exception:  # noqa: BLE001 - an optional counter never blocks the snapshot
+                result[key] = None
         if used_mb > 0:
             result["used_mb"] = used_mb
             result["source"] = "pdh"

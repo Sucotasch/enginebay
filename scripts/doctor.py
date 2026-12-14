@@ -103,6 +103,13 @@ def check_gpu() -> list[Check]:
         return [Check(SKIP, "gpu.vram", "no DXGI adapter reported")]
     detail = f"{free} MB free of {total} MB"
     status = OK if (free or 0) >= 2048 else WARN
+    shared = snap.get("shared_mb")
+    if isinstance(shared, int):
+        detail += f", shared {shared} MB"
+        if shared >= 1024:
+            # Shared = host/PCIe spill: the VRAM-edge law in action, speed is already hurt.
+            detail += " (spill present - experts are outside dedicated VRAM)"
+            status = WARN
     if (free or 0) < 600:
         detail += " - a launch will spill or refuse (guard reserve is 512 MB)"
     return [Check(status, "gpu.vram", detail)]

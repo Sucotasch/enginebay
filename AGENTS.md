@@ -558,6 +558,33 @@ why the default is `--samples 3 --max-tokens 256`; gate PASS (3/3 + deterministi
 short text), median (odd/even/empty), and TPE-lite (a proposal each step, never repeating, distinct
 startup, staying near the good region, None on an exhausted grid).
 
+## F8 VRAM reading: shared/committed added, D3DKMT rejected (2026-12-14)
+
+The backlog item was "VRAM through D3DKMT". The investigation went the other way, and the reasoning
+is recorded here so nobody repeats it:
+
+- **PDH has no budget counter on this box.** `GPU Adapter Memory(*)` exposes `Dedicated Usage`,
+  `Shared Usage` and `Total Committed` - there is **no** `Dedicated Limit`, so the WDDM budget is not
+  reachable through the machinery we already trust.
+- **`D3DKMT_QUERYSTATISTICS` is a trap for a launcher.** In the Windows SDK 10.0.26100.0 it is a
+  version-dependent struct whose union grows with WDDM3.1 members (`QuerySegment2`,
+  `QuerySegmentUsage`, ...) and whose result is another large union. A ctypes mirror with one wrong
+  offset does not return a bad number - it crashes the process. The value we actually need (free
+  VRAM) is already measured reliably by PDH usage + DXGI total, validated against every benchmark.
+- **The documented route to the budget is DXGI 1.4** (`IDXGIAdapter3::QueryVideoMemoryInfo`), not
+  D3DKMT. It needs raw COM vtable calls; that is the path to take **if** the budget is ever required,
+  and it should be done as COM with an index check, never as D3DKMT structs.
+
+What was worth adding from the same counters is now in the snapshot: **`shared_mb`** and
+**`committed_mb`** (`_max_luid_mb` aggregates per LUID, mirrors summed, largest adapter taken).
+`shared_mb` is the direct signal of the VRAM-edge law - when experts fall out of dedicated VRAM this
+number climbs - so doctor now shows it and warns at >= 1 GB ("spill present"). Measured idle on this
+box: total 16063, used ~487, free ~15576, shared ~76, committed ~882 MB.
+
+`scripts/test_vram_snapshot.py`: 9 checks - per-LUID mirror summing, largest-adapter selection,
+empty/garbage/negative/None input, the documented snapshot keys, shared/committed being int or None,
+`free = total - used`, and the soft invariant `shared <= committed`.
+
 ## F2 doctor (shipped 2026-12-14)
 
 `python scripts/doctor.py [--releases] [--json]` — one health report, no model start. Checks:
