@@ -489,6 +489,36 @@ only as many as needed, the impossible-target case returning every candidate, pr
 PIDs only, the registry round-trip, and termination refusing a foreign image, matching a case-
 insensitive engine name, and refusing an unreadable image.
 
+## F6 two-way argv (shipped 2026-12-14)
+
+Presets are still opaque strings, but the launcher can now read and edit them as fields without
+losing anything it does not model.
+
+- `PARAM_FIELDS` (launcher.py) is the modelled set: `ctx`, `ncmoe`, `ngl`, `np`, `batch`, `ubatch`,
+  `threads`, `threads_batch`, `kv_k`, `kv_v`, `flash`, `reasoning`, `temperature`, `top_p`, `top_k`,
+  `min_p`, `presence`, `repeat`. Each entry lists every spelling an engine uses (`-c` / `--ctx` /
+  `--ctx-size`, `--temp` / `--temperature`, ...).
+- `parse_params` is quote-aware and does **not** treat backslash as an escape, so Windows paths and
+  `-ot "blk\.6\.ffn_.*=CPU"` survive. It returns the fields, the token index of each value, the
+  flag index, and the tokens it does not model.
+- `apply_fields` rewrites **only the value token of a changed field**; every other token stays
+  byte-identical. With no changes it returns the input string unchanged. An absent field is appended
+  with its first spelling; an empty value removes the flag (and its separate value token). Both
+  `--flag value` and `--flag=value` are handled, and the original flag spelling is kept (`--ctx`
+  stays `--ctx` on seppia).
+- `Fields...` opens `FieldsDialog`: a form over those 18 fields plus a read-only line listing the
+  preserved tokens. Apply re-renders the params text; nothing else in the GUI changes.
+
+Scope: this is inspectability and safe editing, not a second source of truth - presets keep their
+params string, and an engine switch still resets params to that engine's defaults (deliberate: a
+foreign flag on another engine is excluded by the flag-boundary rules).
+
+`scripts/test_f6_params.py`: 40 checks - byte-identical round-trip for a llama.cpp string, a seppia
+string and a quoted one; every modelled field parsed from both engines; unknown tokens listed;
+edits touching only their own value; an absent field appended; a boolean-ish value rewritten; the
+seppia `--ctx` spelling kept; removal dropping flag+value; quoted paths and the `-ot` pattern
+surviving; the `=` form; and the dialog applying only the changed field.
+
 ## F2 doctor (shipped 2026-12-14)
 
 `python scripts/doctor.py [--releases] [--json]` — one health report, no model start. Checks:

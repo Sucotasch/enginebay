@@ -24,7 +24,7 @@ from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QGroupBox, QLineEdit, QPushButton, QLabel, QComboBox,
     QTextEdit, QListWidget, QListWidgetItem, QCheckBox, QFileDialog,
-    QMessageBox, QInputDialog, QDialog, QMenu, QTableWidget, QTableWidgetItem,
+    QMessageBox, QInputDialog, QDialog, QMenu, QTableWidget, QTableWidgetItem, QFormLayout,
     QAbstractItemView,
 )
 
@@ -836,6 +836,127 @@ def fit_plan(model: str, engine_id: str, params: str, ctx: int, total_mb: int,
     return plan
 
 
+PARAM_FIELDS = (
+    # key,            spellings (first one is used when the flag is added), label
+    ("ctx",           ("-c", "--ctx", "--ctx-size"),            "Context tokens"),
+    ("ncmoe",         ("--n-cpu-moe",),                          "Expert layers on CPU"),
+    ("ngl",           ("-ngl", "--n-gpu-layers"),                "GPU layers"),
+    ("np",            ("-np", "--parallel"),                     "Parallel slots"),
+    ("batch",         ("-b", "--batch-size"),                    "Batch -b"),
+    ("ubatch",        ("-ub", "--ubatch-size"),                  "Micro-batch -ub"),
+    ("threads",       ("-t", "--threads"),                       "Threads"),
+    ("threads_batch", ("-tb", "--threads-batch"),                "Threads (batch)"),
+    ("kv_k",          ("-ctk", "--cache-type-k"),                "KV type K"),
+    ("kv_v",          ("-ctv", "--cache-type-v"),                "KV type V"),
+    ("flash",         ("-fa", "--flash-attn"),                   "Flash attention"),
+    ("reasoning",     ("--reasoning",),                          "Reasoning mode"),
+    ("temperature",   ("--temp", "--temperature"),               "Temperature"),
+    ("top_p",         ("--top-p",),                              "top_p"),
+    ("top_k",         ("--top-k",),                              "top_k"),
+    ("min_p",         ("--min-p",),                              "min_p"),
+    ("presence",      ("--presence-penalty",),                   "Presence penalty"),
+    ("repeat",        ("--repeat-penalty",),                     "Repeat penalty"),
+)
+PARAM_FLAG_TO_KEY = {sp: key for key, spellings, _ in PARAM_FIELDS for sp in spellings}
+
+
+def _argv_tokens(text: str) -> list[str]:
+    """Split on whitespace outside quotes; tokens keep their quotes verbatim.
+
+    Backslash is NOT special: Windows paths (G:\\Ai\\...) must survive untouched.
+    """
+    tokens, buf, quote = [], [], None
+    for ch in text or "":
+        if quote:
+            buf.append(ch)
+            if ch == quote:
+                quote = None
+        elif ch in ('"', "'"):
+            quote = ch
+            buf.append(ch)
+        elif ch.isspace():
+            if buf:
+                tokens.append("".join(buf))
+                buf = []
+        else:
+            buf.append(ch)
+    if buf:
+        tokens.append("".join(buf))
+    return tokens
+
+
+def parse_params(params: str) -> dict:
+    """Fields, the exact token index of each value, and everything we do not model.
+
+    Accepts both `--flag value` and `--flag=value`; the flag token itself is never rewritten, so
+    engine-specific spellings (`-c` vs `--ctx`) survive an edit.
+    """
+    tokens = _argv_tokens(params)
+    fields: dict[str, str] = {}
+    spans: dict[str, int] = {}
+    flags: dict[str, int] = {}
+    consumed: set[int] = set()
+    for i, tok in enumerate(tokens):
+        if i in consumed:
+            continue
+        flag, eq, val = tok.partition("=")
+        key = PARAM_FLAG_TO_KEY.get(flag)
+        if not key:
+            continue
+        flags[key] = i
+        if eq:
+            fields[key], spans[key] = val, i
+            continue
+        nxt = tokens[i + 1] if i + 1 < len(tokens) else None
+        if nxt is not None and nxt.partition("=")[0] not in PARAM_FLAG_TO_KEY:
+            fields[key], spans[key] = nxt, i + 1
+            consumed.add(i + 1)
+        else:
+            fields[key], spans[key] = "", i
+    unknown = [tok for i, tok in enumerate(tokens) if i not in consumed
+               and tok.partition("=")[0] not in PARAM_FLAG_TO_KEY]
+    return {"fields": fields, "spans": spans, "flags": flags, "tokens": tokens,
+            "known_keys": [k for k, _, _ in PARAM_FIELDS if k in fields],
+            "unknown": unknown}
+
+
+def apply_fields(params: str, changes: dict) -> str:
+    """Rewrite only the changed flags' values; every other token stays byte-identical.
+
+    An absent field is appended with its first spelling; an empty value removes the flag (and its
+    separate value token when there is one). With no changes the original string is returned as-is.
+    """
+    if not changes:
+        return params
+    parsed = parse_params(params)
+    tokens = list(parsed["tokens"])
+    spans, flags = dict(parsed["spans"]), dict(parsed["flags"])
+    drop: set[int] = set()
+
+    for key, value in changes.items():
+        if key not in spans:
+            continue
+        if value in ("", None):
+            drop.add(flags[key])
+            if spans[key] != flags[key]:
+                drop.add(spans[key])
+        else:
+            idx = spans[key]
+            if "=" in tokens[idx]:
+                tokens[idx] = tokens[idx].partition("=")[0] + "=" + str(value)
+            else:
+                tokens[idx] = str(value)
+
+    kept = [tok for i, tok in enumerate(tokens) if i not in drop]
+    additions: list[str] = []
+    for key, value in changes.items():
+        if value in ("", None) or key in spans:
+            continue
+        spellings = next(s for k, s, _ in PARAM_FIELDS if k == key)
+        additions.extend([spellings[0], str(value)])
+    return " ".join(kept + additions)
+
+
 def engine_arch_supported(engine_id: str, model: str) -> tuple[bool, str, tuple[str, ...]]:
     """Does this engine implement the model's architecture?
 
@@ -963,6 +1084,53 @@ class FitDialog(QDialog):
         btns.addWidget(ok)
         btns.addWidget(cancel)
         lay.addLayout(btns)
+
+
+class FieldsDialog(QDialog):
+    """F6: edit the modelled flags as fields; everything else stays in the string verbatim."""
+
+    def __init__(self, parent, params: str):
+        super().__init__(parent)
+        self.setWindowTitle("Launch parameters as fields")
+        self.setMinimumWidth(520)
+        self.params = params
+        self.result_params: str | None = None
+        parsed = parse_params(params)
+        lay = QVBoxLayout(self)
+        form = QFormLayout()
+        self.edits: dict[str, QLineEdit] = {}
+        for key, spellings, label in PARAM_FIELDS:
+            edit = QLineEdit(str(parsed["fields"].get(key, "")))
+            edit.setPlaceholderText("(not set)")
+            self.edits[key] = edit
+            form.addRow(label, edit)
+        lay.addLayout(form)
+        if parsed["unknown"]:
+            note = QLabel("Preserved verbatim: " + " ".join(parsed["unknown"])[:600])
+            note.setWordWrap(True)
+            note.setStyleSheet("color: #8b949e;")
+            lay.addWidget(note)
+        else:
+            lay.addWidget(QLabel("No unmodelled flags in the current string."))
+        btns = QHBoxLayout()
+        ok = QPushButton("Apply to parameters")
+        ok.clicked.connect(self._apply)
+        cancel = QPushButton("Cancel")
+        cancel.clicked.connect(self.reject)
+        btns.addStretch()
+        btns.addWidget(ok)
+        btns.addWidget(cancel)
+        lay.addLayout(btns)
+
+    def _apply(self):
+        changes = {}
+        before = parse_params(self.params)["fields"]
+        for key, edit in self.edits.items():
+            val = edit.text().strip()
+            if val != str(before.get(key, "")):
+                changes[key] = val
+        self.result_params = apply_fields(self.params, changes)
+        self.accept()
 
 
 ENGINES = {
@@ -2082,6 +2250,11 @@ class LLMLauncher(QMainWindow):
 
         paste_btn = QPushButton("\U0001f4cb")
         paste_btn.setFixedWidth(36)
+        fields_btn = QPushButton("Fields...")
+        fields_btn.setToolTip("Edit the modelled flags as fields; unmodelled flags stay verbatim")
+        fields_btn.clicked.connect(self._open_fields)
+        grp_params_layout.addWidget(fields_btn)
+
         paste_btn.clicked.connect(self._paste_params)
         grp_params_layout.addWidget(paste_btn)
 
@@ -2287,6 +2460,13 @@ class LLMLauncher(QMainWindow):
                 time.sleep(0.5)
         except Exception as e:  # noqa: BLE001 - eviction is an offer, never a launch blocker
             self._log(f"LRU check skipped: {type(e).__name__}: {str(e)[:60]}")
+
+    def _open_fields(self):
+        """F6: two-way view over the params string."""
+        dlg = FieldsDialog(self, self.params_text.toPlainText())
+        if dlg.exec() and dlg.result_params is not None:
+            self.params_text.setPlainText(dlg.result_params)
+            self._log("Parameters edited as fields (unmodelled flags preserved)")
 
     def _open_fit_planner(self):
         """F4: size the expert split and batch options for the chosen context."""
