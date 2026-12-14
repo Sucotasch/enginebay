@@ -115,6 +115,7 @@ def main() -> int:
           and {c.name.split(".")[0] for c in checks} >= {"config", "engine", "gpu", "presets", "disk"},
           len(checks))
 
+    shutil.rmtree(tmp, ignore_errors=True)
     print("\n" + ("ALL OK" if not fails else f"FAILURES ({len(fails)}): {fails}"))
     return 1 if fails else 0
 

@@ -713,6 +713,174 @@ _GGUF_MAX_STRING = 64 * 1024               # materialize small strings only
 _GGUF_MAX_ARRAY_ITEMS = 1_000_000
 
 
+# ggml type id -> (elements per block, bytes per block). Unknown ids (ik_llama trellis 144/145)
+# yield None and are reported as "unknown type" instead of being guessed.
+_GGML_BLOCK = {
+    0: (1, 4), 1: (1, 2), 2: (32, 18), 3: (32, 20), 6: (32, 22), 7: (32, 24),
+    8: (32, 34), 9: (32, 36), 10: (256, 84), 11: (256, 110), 12: (256, 144),
+    13: (256, 176), 14: (256, 210), 15: (256, 292), 16: (256, 66), 17: (256, 74),
+    18: (256, 98), 19: (256, 50), 20: (32, 18), 21: (256, 110), 22: (256, 82),
+    23: (256, 136), 24: (1, 1), 25: (1, 2), 26: (1, 4), 27: (1, 8), 28: (1, 8),
+    29: (256, 56), 30: (1, 2),
+}
+
+
+def ggml_type_bytes(type_id: int, elements: int) -> int | None:
+    """Bytes a tensor of `elements` values occupies, or None for an unknown type id."""
+    blk = _GGML_BLOCK.get(type_id)
+    if not blk or elements <= 0:
+        return None
+    per, size = blk
+    return ((elements + per - 1) // per) * size
+
+
+def gguf_layout(path, max_header_bytes: int = 128 << 20) -> dict:
+    """Tensor-table layout of a GGUF: totals, per block, experts vs non-experts.
+
+    Reads the header (KV pairs, which include the tokenizer arrays) and then the tensor infos.
+    Bounded by `max_header_bytes`; returns {"ok": False} rather than raising.
+    """
+    out: dict = {"ok": False}
+    try:
+        with open(path, "rb") as f:
+            buf = bytearray()
+            pos = 0
+
+            def need(n: int) -> bool:
+                nonlocal pos
+                while len(buf) - pos < n:
+                    if len(buf) > max_header_bytes:
+                        return False
+                    chunk = f.read(min(4 << 20, max_header_bytes - len(buf)))
+                    if not chunk:
+                        return False
+                    buf.extend(chunk)
+                return True
+
+            def u(sz: int) -> int | None:
+                nonlocal pos
+                if not need(sz):
+                    return None
+                v = int.from_bytes(buf[pos:pos + sz], "little")
+                pos += sz
+                return v
+
+            def s() -> str | None:
+                nonlocal pos
+                ln = u(8)
+                if ln is None or ln > max_header_bytes or not need(ln):
+                    return None
+                v = bytes(buf[pos:pos + ln]).decode("utf-8", "replace")
+                pos += ln
+                return v
+
+            def skip(t: int) -> bool:
+                nonlocal pos
+                if t in _GGUF_SCALAR_SIZES:
+                    if not need(_GGUF_SCALAR_SIZES[t]):
+                        return False
+                    pos += _GGUF_SCALAR_SIZES[t]
+                    return True
+                if t == 8:
+                    ln = u(8)
+                    if ln is None or ln > max_header_bytes or not need(ln):
+                        return False
+                    pos += ln
+                    return True
+                if t == 9:
+                    et, cnt = u(4), u(8)
+                    if et is None or cnt is None or cnt > max_header_bytes:
+                        return False
+                    if et in _GGUF_SCALAR_SIZES:
+                        total = _GGUF_SCALAR_SIZES[et] * cnt
+                        if total > max_header_bytes or not need(total):
+                            return False
+                        pos += total
+                        return True
+                    if et == 8:
+                        for _ in range(cnt):
+                            ln = u(8)
+                            if ln is None or not need(ln):
+                                return False
+                            pos += ln
+                        return True
+                return False
+
+            if not need(4) or bytes(buf[:4]) != b"GGUF":
+                return out
+            pos = 4
+            ver, tensors, kvs = u(4), u(8), u(8)
+            if not ver or tensors is None or kvs is None or tensors > 200_000:
+                return out
+            for _ in range(kvs):
+                if s() is None:
+                    return out
+                vt = u(4)
+                if vt is None or not skip(vt):
+                    return out
+
+            total = 0
+            per_block: dict[int, int] = {}
+            expert_by_block: dict[int, int] = {}
+            nonexpert = 0
+            expert = 0
+            ple_bytes = 0
+            unknown_types: set[int] = set()
+            for _ in range(tensors):
+                name = s()
+                if name is None:
+                    return out
+                nd = u(4)
+                if nd is None or nd > 8:
+                    return out
+                elements = 1
+                for _ in range(nd):
+                    d = u(8)
+                    if d is None:
+                        return out
+                    elements *= d
+                tid = u(4)
+                if tid is None:
+                    return out
+                if u(8) is None:      # tensor offset, not needed
+                    return out
+                nbytes = ggml_type_bytes(tid, elements)
+                if nbytes is None:
+                    unknown_types.add(tid)
+                    continue
+                total += nbytes
+                m = re.match(r"blk\.(\d+)\.", name)
+                idx = int(m.group(1)) if m else None
+                if idx is not None:
+                    per_block[idx] = per_block.get(idx, 0) + nbytes
+                is_expert = ("exps" in name) or ("_exps" in name) or (".experts." in name)
+                if is_expert:
+                    expert += nbytes
+                    if idx is not None:
+                        expert_by_block[idx] = expert_by_block.get(idx, 0) + nbytes
+                else:
+                    nonexpert += nbytes
+                    if 'per_layer' in name:
+                        ple_bytes = max(ple_bytes, nbytes)
+
+            out.update({
+                "ok": True,
+                "tensors": tensors,
+                "total_mb": total / 2**20,
+                "expert_mb": expert / 2**20,
+                "nonexpert_mb": nonexpert / 2**20,
+                "ple_mb": ple_bytes / 2**20,
+                "blocks": (max(per_block) + 1) if per_block else 0,
+                "per_block_mb": {i: per_block.get(i, 0) / 2**20 for i in sorted(per_block)},
+                "expert_per_block_mb": {i: expert_by_block.get(i, 0) / 2**20
+                                        for i in sorted(expert_by_block)},
+                "unknown_types": sorted(unknown_types),
+            })
+            return out
+    except Exception:  # noqa: BLE001 - a diagnostic never raises
+        return out
+
+
 def gguf_metadata(path) -> dict:
     """Read GGUF header KV pairs we care about. Never raises, never reads
     past the first few MB. Returns {} when the file is not a readable GGUF.

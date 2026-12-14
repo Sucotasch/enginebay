@@ -569,6 +569,143 @@ def context_options(model: str, engine_id: str, params: str, total_mb: int,
     return rows
 
 
+FIT_RESERVE_MB = 600        # the VRAM-edge law: under this the same config swings in speed
+FIT_BUFFER_MB = 512         # compute/scratch slack on top of weights + KV
+FIT_UB_BY_ARCH = {          # measured on this box; anything else keeps the engine default
+    "qwen4exp": ("-b 2048", "-ub 1024"),
+    "qwen35moe": ("-b 2048", "-ub 512"),
+    "gemma4": ("-b 2048", "-ub 512"),
+    "gemma4moe": ("-b 2048", "-ub 512"),
+    "inkling2_loop": ("-b 1024", "-ub 256"),
+    "qwen35": ("-b 1024", "-ub 256"),
+}
+
+
+def fit_plan(model: str, engine_id: str, params: str, ctx: int, total_mb: int,
+             records: dict | None = None, meta: dict | None = None,
+             layout: dict | None = None, log_text: str = "") -> dict:
+    """A concrete llama.cpp-family plan plus the reasoning behind every number.
+
+    Honest limits: seppia places experts itself, so for it the plan only reports context/KV and
+    keeps its params untouched; an unknown tensor type or missing metadata makes the plan say so
+    instead of inventing a layer count.
+    """
+    import engine_diag as _diag
+
+    records = records if records is not None else load_vram_records()
+    meta = meta if meta is not None else (_diag.gguf_metadata(model) or {})
+    layout = layout if layout is not None else (_diag.gguf_layout(model) or {})
+    plan: dict = {"engine": engine_id, "ctx": ctx, "notes": [], "params": params,
+                  "ncmoe": None, "predicted_need_mb": None, "predicted_free_mb": None,
+                  "measured_need_mb": None, "applies": engine_id != "seppia"}
+    if not layout.get("ok"):
+        plan["notes"].append("tensor layout unreadable - cannot size the expert split")
+        return plan
+    if not plan["applies"]:
+        # seppia places experts itself and has no --n-cpu-moe; only the context is meaningful.
+        plan["notes"].append("this engine places experts itself - only the context matters here")
+        return plan
+
+    # KV at the target context: measured slope wins, metadata is the upper bound.
+    slopes = []
+    for c in CTX_CHOICES:
+        key = vram_need_key(model, engine_id, rewrite_ctx(params, c, engine_id))
+        rec = records.get(key)
+        if isinstance(rec, dict) and isinstance(rec.get("mb"), int):
+            if c == ctx:
+                plan["measured_need_mb"] = int(rec["mb"])
+            slopes.append((c, int(rec["mb"])))
+    kv_mib_per_token = None
+    if len(slopes) >= 2:
+        slopes.sort()
+        kv_mib_per_token = (slopes[-1][1] - slopes[0][1]) / (slopes[-1][0] - slopes[0][0])
+        plan["notes"].append(f"KV slope from {len(slopes)} measured launches")
+    if kv_mib_per_token is None:
+        per1k = log_kv_mib_per_1k(log_text)
+        if per1k:
+            kv_mib_per_token = per1k / 1024
+            plan["notes"].append("KV slope from the engine's log line")
+    if kv_mib_per_token is None:
+        per1k = kv_mib_per_1k(meta, kv_kind(params, engine_id))
+        if per1k:
+            kv_mib_per_token = per1k / 1024
+            plan["notes"].append("KV slope from the GGUF shape (upper bound)")
+    kv_mb = int(round((kv_mib_per_token or 0) * ctx))
+    cur_ncmoe_m = re.search(r"--n-cpu-moe[\s=]+(\d+)", params or "")
+    cur_ncmoe = int(cur_ncmoe_m.group(1)) if cur_ncmoe_m else None
+
+    # Non-expert weights that must stay resident; the PLE table is offloaded with -ot on qwen4exp.
+    nonexpert = float(layout.get("nonexpert_mb") or 0)
+    ple = float(layout.get("ple_mb") or meta.get("ple_mb") or 0)
+    if ple and ("per_layer" in (params or "")) and ("CPU" in (params or "").upper()):
+        nonexpert = max(0.0, nonexpert - ple)
+        plan["notes"].append(f"non-expert excludes the {ple:.0f} MB PLE table (offloaded to CPU)")
+    plan["nonexpert_mb"] = int(round(nonexpert))
+    expert_layers = [v for v in (layout.get("expert_per_block_mb") or {}).values() if v > 0]
+    if not expert_layers:
+        plan["notes"].append("no expert tensors found - dense model, no --n-cpu-moe needed")
+        plan["ncmoe"] = None
+        return plan
+    expert_layers.sort()
+    per_layer = expert_layers[len(expert_layers) // 2]
+    n_expert = len(expert_layers)
+    plan["expert_layers"] = n_expert
+    plan["per_layer_mb"] = int(round(per_layer))
+
+    if plan.get("measured_need_mb") is not None and cur_ncmoe is not None:
+        gpu_measured = max(0, n_expert - cur_ncmoe)
+        kv_backed = plan["measured_need_mb"] - nonexpert - gpu_measured * per_layer - FIT_BUFFER_MB
+        if kv_backed > 0:
+            kv_mb = int(round(kv_backed))
+            plan["notes"].append(
+                f"KV backed out from the measured launch at this context "
+                f"({plan['measured_need_mb']} MB with --n-cpu-moe {cur_ncmoe}): {kv_mb} MB")
+    plan["kv_mb"] = kv_mb
+
+    budget = total_mb - FIT_RESERVE_MB - kv_mb - FIT_BUFFER_MB - nonexpert
+    if budget <= 0:
+        plan["notes"].append("no VRAM left for experts - run at a smaller context or use a smaller quant")
+        plan["ncmoe"] = n_expert
+        return plan
+    gpu_layers = min(n_expert, int(budget // per_layer))
+    ncmoe = n_expert - gpu_layers
+    plan["ncmoe"] = ncmoe
+    need = nonexpert + gpu_layers * per_layer + kv_mb + FIT_BUFFER_MB
+    plan["predicted_need_mb"] = int(round(need))
+    plan["predicted_free_mb"] = int(round(total_mb - need))
+
+    flag_ncmoe = f"--n-cpu-moe {ncmoe}"
+    out = rewrite_ctx(params, ctx, engine_id)
+    out = re.sub(r"--n-cpu-moe[\s=]+\d+", flag_ncmoe, out) if "--n-cpu-moe" in out \
+        else (out.rstrip() + " " + flag_ncmoe)
+    b_opt, ub_opt = FIT_UB_BY_ARCH.get(str(meta.get("arch") or ""), (None, None))
+    if b_opt:
+        out = re.sub(r"(^|\s)-b[\s=]+\d+", lambda m: f"{m.group(1)}{b_opt}", out)
+        if "-b " not in out:
+            out = out.rstrip() + " " + b_opt
+        out = re.sub(r"(^|\s)-ub[\s=]+\d+", lambda m: f"{m.group(1)}{ub_opt}", out)
+        if "-ub " not in out:
+            out = out.rstrip() + " " + ub_opt
+    plan["params"] = " ".join(out.split())
+    if plan["notes"]:
+        plan["notes"].append("")
+    plan["notes"].append(
+        f"{n_expert} expert layers x {per_layer:.0f} MB, {gpu_layers} on the GPU -> "
+        f"--n-cpu-moe {ncmoe}; KV {kv_mb} MB, non-expert {nonexpert:.0f} MB, buffer {FIT_BUFFER_MB} MB")
+    if plan["predicted_free_mb"] is not None:
+        plan["notes"].append(f"predicted free VRAM after load: {plan['predicted_free_mb']} MB "
+                             f"(target >= {FIT_RESERVE_MB} MB)")
+    if plan["measured_need_mb"] is not None:
+        delta = plan["predicted_need_mb"] - plan["measured_need_mb"]
+        plan["notes"].append(f"measured at this context: {plan['measured_need_mb']} MB - "
+                             f"prediction differs by {delta:+d} MB")
+        if cur_ncmoe is not None and cur_ncmoe != ncmoe:
+            plan["notes"].append(
+                f"current --n-cpu-moe {cur_ncmoe} was measured here; {ncmoe} uses more GPU "
+                f"and is UNMEASURED - verify with one run before keeping it")
+    return plan
+
+
 def engine_arch_supported(engine_id: str, model: str) -> tuple[bool, str, tuple[str, ...]]:
     """Does this engine implement the model's architecture?
 
@@ -663,6 +800,39 @@ class ContextDialog(QDialog):
         if 0 <= r < len(self._rows):
             self.picked = self._rows[r]["ctx"]
         self.accept()
+
+
+class FitDialog(QDialog):
+    """Show the F4 plan (numbers + reasoning) and apply it to the parameters."""
+
+    def __init__(self, parent, plan: dict):
+        super().__init__(parent)
+        self.setWindowTitle("Fit plan")
+        self.setMinimumWidth(760)
+        self.plan = plan
+        lay = QVBoxLayout(self)
+        text = QTextEdit()
+        text.setReadOnly(True)
+        lines = list(plan.get("notes") or [])
+        lines.append("")
+        lines.append("Resulting parameters:")
+        lines.append(plan.get("params") or "")
+        if plan.get("ncmoe") is None and plan.get("engine") == "seppia":
+            lines.append("")
+            lines.append("seppia places experts itself - only the context is meaningful here.")
+        text.setPlainText("\n".join(lines))
+        text.setMinimumHeight(260)
+        lay.addWidget(text)
+        btns = QHBoxLayout()
+        ok = QPushButton("Apply to parameters")
+        ok.setEnabled(bool(plan.get("applies") and plan.get("params")))
+        ok.clicked.connect(self.accept)
+        cancel = QPushButton("Cancel")
+        cancel.clicked.connect(self.reject)
+        btns.addStretch()
+        btns.addWidget(ok)
+        btns.addWidget(cancel)
+        lay.addLayout(btns)
 
 
 ENGINES = {
@@ -1785,6 +1955,12 @@ class LLMLauncher(QMainWindow):
         paste_btn.clicked.connect(self._paste_params)
         grp_params_layout.addWidget(paste_btn)
 
+        fit_btn = QPushButton("Fit...")
+        fit_btn.setToolTip("Plan --n-cpu-moe / -b / -ub for the current context from the real "
+                           "tensor layout and our measured VRAM-edge law")
+        fit_btn.clicked.connect(self._open_fit_planner)
+        grp_params_layout.addWidget(fit_btn)
+
         ctx_btn = QPushButton("Context...")
         ctx_btn.setToolTip("Pick a context size with a VRAM estimate from real launches")
         ctx_btn.clicked.connect(self._open_context_picker)
@@ -1919,6 +2095,40 @@ class LLMLauncher(QMainWindow):
         if path:
             self.model_entry.setText(path)
             save_history(path, self.history)
+
+    def _open_fit_planner(self):
+        """F4: size the expert split and batch options for the chosen context."""
+        model = self.model_entry.text().strip()
+        if not model or not Path(model).is_file():
+            QMessageBox.information(self, "Fit", "Pick a model file first.")
+            return
+        eng = self._current_engine_id()
+        params = self.params_text.toPlainText()
+        ctx = ctx_from_params(params) or 131072
+        try:
+            total = int((diag.vram_snapshot() or {}).get("total_mb") or 0)
+        except Exception:  # noqa: BLE001
+            total = 0
+        if not total:
+            QMessageBox.information(self, "Fit", "VRAM total is unavailable on this system.")
+            return
+        log_text = ""
+        try:
+            logs = sorted((SCRIPT_DIR / "logs").glob("*.log"),
+                          key=lambda q: q.stat().st_mtime, reverse=True)
+            if logs:
+                log_text = logs[0].read_text(encoding="utf-8", errors="replace")[-200_000:]
+        except Exception:  # noqa: BLE001
+            pass
+        plan = fit_plan(model, eng, params, ctx, total, meta=diag.gguf_metadata(model) or {},
+                        layout=diag.gguf_layout(model) or {}, log_text=log_text)
+        if not plan.get("applies"):
+            plan["notes"].append("This engine ignores --n-cpu-moe: nothing to apply but the context.")
+        dlg = FitDialog(self, plan)
+        if dlg.exec() and plan.get("params"):
+            self.params_text.setPlainText(plan["params"])
+            self._log(f"Fit: ncmoe={plan.get('ncmoe')} predicted free "
+                      f"{plan.get('predicted_free_mb')} MB at {plan.get('ctx', ctx) // 1024}K")
 
     def _open_context_picker(self):
         """F3: show memory per candidate context and apply the chosen one."""
@@ -2923,7 +3133,7 @@ class LLMLauncher(QMainWindow):
         key = vram_need_key(model, engine_id, params)
         save_vram_record(key, used, {
             "model": os.path.basename(model), "engine": engine_id,
-            "ctx": _ctx_from_params(params),
+            "ctx": _ctx_from_params(params), "params": params,
         })
         self._log(f"VRAM: measured {used} MB for this model+ctx (saved for next time)")
 

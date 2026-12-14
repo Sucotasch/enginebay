@@ -411,6 +411,51 @@ parser details were needed: the attention window must wait for `key_length` itse
 `256`, the embed/heads fallback would say `128`), and the early exit on `expert_count` must wait
 until `key_length` is in hand - Qwen4 writes `expert_count` right after `head_count_kv`.
 
+## F4 fit planner (shipped 2026-12-14)
+
+`Fit...` next to the launch parameters plans the expert split and batch options for the chosen
+context and shows its reasoning; applying rewrites `-c`/`--ctx`, `--n-cpu-moe`, `-b`, `-ub` in
+place and keeps every other flag.
+
+Inputs and how they are obtained:
+
+- **Tensor layout** (`engine_diag.gguf_layout`): reads the GGUF header and tensor table, computes
+  exact bytes per tensor via `ggml_type_bytes` (unknown types such as ik_llama's trellis 144/145
+  are reported, never guessed). Our Qwen4 Q4_K_M: **expert 19 098 MB, non-expert 15 298 MB**
+  (including the **13 428 MB PLE table**), expert layers ~**498 MB** each, 41 blocks. One read,
+  ~0.4 s, no model load.
+- **KV at the target context**: a linear fit over measured launches, else seppia's log line, else
+  the GGUF shape. The shape is only an **upper bound** for hybrid models, so when a measured launch
+  exists at this context the planner **backs KV out of the measurement**:
+  `kv = measured - non_expert - gpu_layers x per_layer - buffer`.
+  On our Qwen4 at 128K with `--n-cpu-moe 22` (19 GPU layers) that yields **2353 MB** where the
+  raw shape would claim 5576 MB - the difference is exactly why the back-out exists.
+- **VRAM-edge law**: pick the **largest GPU expert share that still leaves >= 600 MB**
+  (`FIT_RESERVE_MB`), with 512 MB compute slack (`FIT_BUFFER_MB`).
+
+The plan for our Qwen4 at 128K: 21 GPU layers -> `--n-cpu-moe 20`, predicted free ~870 MB, and it
+states plainly that the measured config was `--n-cpu-moe 22` and that **20 is UNMEASURED - verify
+with one run** before keeping it. That is deliberate: the planner is a calculator over our data,
+not an oracle.
+
+Boundaries: **seppia** places experts itself and has no `--n-cpu-moe`, so its plan says so and
+leaves the params untouched; a **dense** model plans no `--n-cpu-moe`; an unreadable layout is
+reported instead of a guessed layer count.
+
+`--n-cpu-moe`/`-b`/`-ub` rules are a measured table by architecture (`qwen4exp`: `-b 2048 -ub 1024`;
+`qwen35moe`/`gemma4*`: `-b 2048 -ub 512`; `inkling2_loop`/`qwen35`: `-b 1024 -ub 256`), taken from
+the campaigns above - not a universal optimum.
+
+From now on `vram_records.json` also stores the **params** of the measured launch, so a config -
+not only "engine + model + ctx" - can be identified later. Older records lack it and are treated
+as config-agnostic measurements.
+
+`scripts/test_fit_plan.py`: 28 checks - ggml type sizes (incl. rounding and an unknown type), a
+synthetic GGUF exercising `gguf_layout` (expert/non-expert/PLE/block indexing), the KV back-out, the
+edge-law ncmoe, the reserve respected, batch options applied per architecture, unrelated flags
+preserved, the UNMEASURED label, a matching measured config producing no warning, seppia and dense
+boundaries, and a quiet refusal on an unreadable layout.
+
 ## F2 doctor (shipped 2026-12-14)
 
 `python scripts/doctor.py [--releases] [--json]` — one health report, no model start. Checks:
