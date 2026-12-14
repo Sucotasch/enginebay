@@ -519,6 +519,45 @@ edits touching only their own value; an absent field appended; a boolean-ish val
 seppia `--ctx` spelling kept; removal dropping flag+value; quoted paths and the `-ot` pattern
 surviving; the `=` form; and the dialog applying only the changed field.
 
+## F7 TPE-lite autotuner (shipped 2026-12-14)
+
+`python scripts/autotune.py` searches a small discrete space of launch knobs and ranks configs by
+measured decode, with a quality gate before a winner is accepted.
+
+- **Search**: `TpeLite` is a dependency-free Parzen/TPE over the grid. The first `startup` trials
+  use a deterministic spread (first, last, middle, ...) so the space is seen before modelling; after
+  that each unevaluated candidate gets `lg / lb` where `lg` is the mean `exp(-hamming/scale)` to the
+  top-quartile configs and `lb` the same to the rest. Never repeats a tried config; returns None when
+  the grid is exhausted.
+- **Space**: `--space '{"ncmoe": [18,20,22,24], "ubatch": [512,1024]}'` over the F6 field names
+  (`ncmoe`, `ubatch`, `batch`, `ctx`, `ngl`, `threads`, `kv_k`, `kv_v`); `apply_cfg` rewrites only
+  those flags through `apply_fields`, so everything else in the base params is preserved.
+- **Per trial**: launch on a scratch port through the launcher's own argv builders, wait `/health`,
+  a 4-token warmup, then `samples` completions at `temperature 0`; tokens come from `usage`, the
+  score is the **median** t/s (our protocol: never a single sample). Sanity: no repeated 8-word
+  shingles. Then the trial is killed and the script waits (<= 60 s) for free VRAM to return to its
+  baseline - the launch-after-kill trap applies to every trial.
+- **Thinking caveat, measured live**: with `max_tokens 32` a thinking model spends the whole budget
+  on reasoning and returns **empty content**. That is not a failed trial (the speed is in `usage`),
+  so `ok` requires tokens and no loop, and the empty-content count is recorded separately.
+- **Quality gate** on the winner: three QA tasks (17*23 = 391, sum of squares 1..10 = 385, "reply
+  with exactly READY") plus determinism (the first task answered twice at temperature 0). A failure
+  rejects the winner. **PPL is not used**: no engine here exposes logits/PPL over the OpenAI API, and
+  building a second inference path for it was judged out of scope; QA + determinism is the standing
+  substitute, and `scripts/qa_modified_model.py` plus the long-context needle remain the adoption
+  gates for a preset.
+- Output: a `.jsonl` with one row per trial (`cfg`, `params`, `median_ts`, `samples`, `looped`,
+  `error`) and the gate verdict, so a run is re-readable rather than a printed table that scrolls.
+
+Live validation (one candidate, the shipped Qwen4 MoE params at 128K): trial ok, median ~32 t/s with
+samples 23.3 / 40.6 at `max_tokens 32` - short generations are noisy (first-token overhead), which is
+why the default is `--samples 3 --max-tokens 256`; gate PASS (3/3 + deterministic).
+
+`scripts/test_autotune.py`: 31 checks - space parsing and rejection, cartesian grid, field mapping
+(`ubatch` -> `-ub`), `apply_cfg` preserving unknown flags, the loop detector (looped text, prose,
+short text), median (odd/even/empty), and TPE-lite (a proposal each step, never repeating, distinct
+startup, staying near the good region, None on an exhausted grid).
+
 ## F2 doctor (shipped 2026-12-14)
 
 `python scripts/doctor.py [--releases] [--json]` — one health report, no model start. Checks:
