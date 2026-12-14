@@ -19,7 +19,7 @@ cheap because it needs no new argv shape.
 
 | # | Feature | From | Why it matters here | Effort |
 |---|---|---|---|---|
-| F1 | **Prefix warmup / parking**: send the agent's system+tools prompt once at start, park it in the prompt cache (and on disk when the engine allows) | seppia `warmup` | 0.97 s → 0.40 s TTFT on every new conversation; we already pay `--cache-ram` 8 GB, this fills it | S |
+| F1 | **DONE 2026-12-14** - launcher parks the agent prefix once per launch at Online; `cache_prompt: true`, one token, off when the prefix is empty; `scripts/test_warmup.py`. | **Prefix warmup / parking**: send the agent's system+tools prompt once at start, park it in the prompt cache (and on disk when the engine allows) | seppia `warmup` | 0.97 s → 0.40 s TTFT on every new conversation; we already pay `--cache-ram` 8 GB, this fills it | S |
 | F2 | **`doctor`**: one command that reports GPU, sidecars (mmproj/mtp/dflash), KV cache path, model files, engine version, live VRAM | seppia `doctor` | replaces three ad-hoc preflights we keep repeating | S |
 | F3 | **Context picker with a memory estimate per option**, remembered per model | official ggml-org/Llama-Windows | cheapest real version of the fit planner; stops the "96K looked fine" class of mistakes | S-M |
 | F4 | **Fit planner**: from the GGUF header price dense + experts + KV (per architecture: SWA / recurrent / GQA / intervals) + compute buffer + vision tower, and suggest `--n-cpu-moe` from the model's own expert byte fraction; re-plan live when ctx or split changes | giga-strata, Quartermaster | turns the 600 MB headroom law into UI instead of a paragraph in AGENTS.md | M |

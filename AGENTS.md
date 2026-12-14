@@ -342,6 +342,27 @@ and keeps the port in sync on change. `_dsh_upsert_local_llama(content, host, po
 function — keep it that way. **Only the `local_llama` block is ever touched**; DSH's
 settings.yaml is user-owned, so keep `~/.dsh/settings.yaml.pre-*` backups when hand-editing.
 
+## Prefix warmup (F1, shipped 2026-12-14)
+
+llama.cpp keeps prompt states in RAM (`--cache-ram`, default 8192 MiB) and reuses one whose
+prefix matches - measured before as 26.5 s cold against 0.86 s on a repeat. The launcher now lets
+the prefix be **parked once per launch**:
+
+- GUI row "Warm agent prefix after launch" + a line edit for the agent's system+tools text;
+  config keys `warmup_on` / `warmup_text` (persisted on edit and on launch).
+- When the health monitor first reports **Online** after a launch, `_maybe_warmup()` posts one
+  request (system=prefix, user="warmup", `max_tokens 1`, `temperature 0`, `cache_prompt: true`)
+  in a background thread and logs `Warmup: prefix parked in N s`. An empty prefix disables it and
+  logs that instead; the checkbox defaults on only when text is already configured.
+- Never blocks the UI, never raises: `post_warmup()` returns `(ok, detail, seconds)` and a failure
+  is only a log line, because a warmup must never cost a launch.
+- Engines that do not know `cache_prompt` (seppia, ik_llama variants) answer normally - one extra
+  token, nothing else. The benefit is llama.cpp-family only, which is where the RAM cache is.
+
+`scripts/test_warmup.py` (no GPU) covers the payload shape (prefix as system, `cache_prompt`,
+one token, temperature 0, no model path), the empty/whitespace off switch, a successful post
+against a stub OpenAI server, and that a 500 or an unreachable host is reported rather than raised.
+
 ## Git rules (user-mandated, 2026-10-10)
 
 **Commits and pushes happen ONLY on an explicit user command.** Finishing a task is not

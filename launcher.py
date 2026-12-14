@@ -372,6 +372,41 @@ def binary_belongs_to_engine(binary: str, engine_id: str) -> bool:
         return True
 
 
+def warmup_payload(text: str, max_tokens: int = 1) -> dict | None:
+    """The request that parks an agent prefix in the engine's prompt cache.
+
+    llama.cpp's `cache_prompt` reuses a matching prefix from `--cache-ram` (measured elsewhere:
+    26.5 s cold -> 0.86 s repeat). Engines that do not know the field answer normally. Empty or
+    whitespace-only text disables the warmup, so nothing is sent by accident.
+    """
+    text = (text or "").strip()
+    if not text:
+        return None
+    return {
+        "messages": [{"role": "system", "content": text},
+                     {"role": "user", "content": "warmup"}],
+        "max_tokens": max(1, int(max_tokens)),
+        "temperature": 0.0,
+        "cache_prompt": True,
+        "stream": False,
+    }
+
+
+def post_warmup(url: str, payload: dict, timeout: float = 900.0) -> tuple[bool, str, float]:
+    """POST the warmup request. Never raises: (ok, detail, seconds)."""
+    t0 = time.time()
+    try:
+        req = urllib.request.Request(url + "/v1/chat/completions",
+                                     data=json.dumps(payload).encode(),
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            body = json.loads(r.read())
+        usage = body.get("usage") or {}
+        return True, f"prompt {usage.get('prompt_tokens')} tok", time.time() - t0
+    except Exception as e:  # noqa: BLE001 - a warmup must never break a launch
+        return False, f"{type(e).__name__}: {str(e)[:80]}", time.time() - t0
+
+
 def engine_arch_supported(engine_id: str, model: str) -> tuple[bool, str, tuple[str, ...]]:
     """Does this engine implement the model's architecture?
 
@@ -1467,6 +1502,24 @@ class LLMLauncher(QMainWindow):
         net_layout.addStretch()
         main_layout.addLayout(net_layout)
 
+        # Warmup: park the agent's standard prefix in the engine's prompt cache after launch.
+        warm_layout = QHBoxLayout()
+        self.warm_cb = QCheckBox("Warm agent prefix after launch")
+        self.warm_cb.setToolTip(
+            "Once the server is online, send the prefix below one time (max 1 token).\n"
+            "llama.cpp keeps it in --cache-ram, so the first real request with the same\n"
+            "system+tools prefix reuses it instead of prefilling again. Empty text = off.")
+        self.warm_cb.setChecked(bool(self.cfg.get(
+            "warmup_on", bool(str(self.cfg.get("warmup_text", "")).strip()))))
+        warm_layout.addWidget(self.warm_cb)
+        self.warm_entry = QLineEdit(str(self.cfg.get("warmup_text", "")))
+        self.warm_entry.setPlaceholderText(
+            "agent system + tools prefix text (paste once; kept in the launcher config)")
+        warm_layout.addWidget(self.warm_entry, 1)
+        main_layout.addLayout(warm_layout)
+        self.warm_cb.toggled.connect(self._save_warmup_cfg)
+        self.warm_entry.editingFinished.connect(self._save_warmup_cfg)
+
         # ── Presets ──
         preset_layout = QHBoxLayout()
         preset_layout.setSpacing(6)
@@ -2248,6 +2301,7 @@ class LLMLauncher(QMainWindow):
         # Baseline VRAM (system-wide usage) BEFORE the process exists — the
         # post-load snapshot delta against this is the model's real footprint.
         self._launch_model, self._launch_params = model, params
+        self._warmup_done = False
         self._launch_engine = self._current_engine_id()
         self._server_ready = False
         self.vram_baseline_mb = None
@@ -2279,7 +2333,9 @@ class LLMLauncher(QMainWindow):
         save_config({
             **self.cfg,
             "model": model, "binary": binary, "host": host, "port": port,
-            "params": params, "engine_id": self._current_engine_id()
+            "params": params, "engine_id": self._current_engine_id(),
+            "warmup_on": self.warm_cb.isChecked() if hasattr(self, "warm_cb") else False,
+            "warmup_text": self.warm_entry.text().strip() if hasattr(self, "warm_entry") else "",
         })
         save_history(model, self.history)
 
@@ -2798,10 +2854,45 @@ class LLMLauncher(QMainWindow):
 
     # ── Helpers ─────────────────────────────────────────────────────
 
+    def _save_warmup_cfg(self, *_):
+        """Keep the checkbox and prefix text in the launcher config immediately."""
+        try:
+            self.cfg["warmup_on"] = self.warm_cb.isChecked()
+            self.cfg["warmup_text"] = self.warm_entry.text().strip()
+            save_config(self.cfg)
+        except Exception:  # noqa: BLE001 - a config write must never break the UI
+            pass
+
+    def _maybe_warmup(self):
+        """Run the warmup once per launch, in a thread, never blocking the UI."""
+        if getattr(self, "_warmup_done", True):
+            return
+        if not hasattr(self, "warm_cb") or not self.warm_cb.isChecked():
+            self._warmup_done = True
+            return
+        text = self.warm_entry.text().strip() if hasattr(self, "warm_entry") else ""
+        payload = warmup_payload(text)
+        if payload is None:
+            self._warmup_done = True
+            self._log("Warmup: no prefix configured - skipped")
+            return
+        self._warmup_done = True
+        host = self.host_entry.text().strip() or HOST
+        port = self.port_entry.text().strip() or PORT
+        threading.Thread(target=self._run_warmup,
+                         args=(f"http://{host}:{port}", payload), daemon=True).start()
+
+    def _run_warmup(self, url: str, payload: dict):
+        ok, detail, secs = post_warmup(url, payload)
+        msg = (f"Warmup: prefix parked in {secs:.1f} s ({detail})" if ok
+               else f"Warmup failed after {secs:.1f} s: {detail}")
+        self._log_signal.emit(msg)
+
     def _set_status(self, state: str):
         if state == "online":
             self.status_label.setText(" \u25cf Online ")
             self.status_label.setStyleSheet("color: #3fb950; font-weight: bold; font-size: 10pt;")
+            self._maybe_warmup()
         elif state == "loading":
             self.status_label.setText(" \u25cf Loading... ")
             self.status_label.setStyleSheet("color: #d29922; font-weight: bold; font-size: 10pt;")
