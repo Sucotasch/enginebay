@@ -374,6 +374,43 @@ the prefix be **parked once per launch**:
 one token, temperature 0, no model path), the empty/whitespace off switch, a successful post
 against a stub OpenAI server, and that a 500 or an unreachable host is reported rather than raised.
 
+## F3 context picker (shipped 2026-12-14)
+
+`Context...` next to the launch parameters shows one row per candidate context (64K, 96K, 128K,
+192K, 256K) with need MB, free MB after it, a verdict and the **source of the number**, and applies
+the chosen one by rewriting `-c` / `--ctx` in place (`rewrite_ctx`, engine-aware, every other flag
+byte-identical).
+
+The policy follows our measured VRAM-edge law, and it never dresses an estimate as a measurement:
+
+- **measured** - `vram_records.json` has an entry for this engine + model basename + context. The
+  launcher writes one on every launch that reaches a load-finished marker.
+- **estimate** - the nearest measured point extrapolated with a KV slope. Slope sources in order:
+  a linear fit through two or more measured points; the engine's own log line
+  (seppia: `kv-grow ... (120/850 MiB)` -> 3.32 MiB per 1K tokens on Qwen4); the GGUF's KV shape
+  (`blocks x heads_kv x (k_len+v_len) x bits/8`) as an **upper bound**, because hybrid models
+  (qwen4exp = GDN layers + a few attention layers) hold KV only for the attention subset.
+- **unknown** - nothing measured and no anchor; the row says so and one launch calibrates it.
+
+Verdicts: **600+ MB free fits**, 200-600 **tight** (the same config swings in speed - our 96K dense
+27B evidence), **<200 spills**.
+
+Two real bugs surfaced while building it:
+
+1. `_ctx_from_params` (the `vram_records` key) understood `-c` and `--ctx-size` but **not
+   `--ctx`**, so every seppia record collapsed into `c?` and the guard could hand a 256K
+   measurement to a 64K launch. Fixed; `scripts/test_context_picker.py` pins it.
+2. `_is_model_loaded_line` only matched `model loaded` / `listening on http`. **seppia's banner says
+   `listen     http://127.0.0.1:8888`** and its engine log says `ready for requests`, so no seppia
+   launch ever recorded a measured footprint - which is exactly why the F3 table was `unknown` for
+   seppia while llama.cpp had a record. Both markers added (plus a negative check that a
+   "loading tensors" line is not a marker).
+
+`engine_diag.gguf_metadata` now also returns `heads`, `heads_kv`, `k_len`, `v_len`, `embed`. Two
+parser details were needed: the attention window must wait for `key_length` itself (Qwen4 writes
+`256`, the embed/heads fallback would say `128`), and the early exit on `expert_count` must wait
+until `key_length` is in hand - Qwen4 writes `expert_count` right after `head_count_kv`.
+
 ## F2 doctor (shipped 2026-12-14)
 
 `python scripts/doctor.py [--releases] [--json]` — one health report, no model start. Checks:

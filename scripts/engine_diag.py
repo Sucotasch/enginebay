@@ -812,6 +812,10 @@ def gguf_metadata(path) -> dict:
             # but only for a bounded grace window of further keys, so a dense
             # model still exits promptly and never walks the tokenizer arrays.
             grace: int | None = None
+            # Attention shape (F3): head counts follow context_length in llama.cpp-written
+            # headers, but some writers put them later. Wait up to 48 more keys for them, then
+            # stop - the tokenizer arrays live far beyond that and we never read them.
+            attn_grace: int | None = None
             for _ in range(kv_count):
                 key = s()
                 vt = u(4)
@@ -847,11 +851,22 @@ def gguf_metadata(path) -> dict:
                         and kv.get(f"{arch}.context_length") is not None):
                     has_experts = (kv.get(f"{arch}.expert_count") is not None
                                    or kv.get("general.expert_count") is not None)
-                    if has_experts:
+                    # The expert count can precede key_length/value_length (Qwen4 writes
+                    # expert_count right after head_count_kv), so an early exit on experts
+                    # alone loses the KV shape F3 needs. Break only once BOTH are in hand.
+                    if has_experts and kv.get(f"{arch}.attention.key_length") is not None:
                         break
                     if grace is None:
                         grace = 32
                     grace -= 1
+                    if arch is not None and (
+                            kv.get(f"{arch}.attention.head_count") is None
+                            or kv.get(f"{arch}.attention.key_length") is None):
+                        if attn_grace is None:
+                            attn_grace = 48
+                        attn_grace -= 1
+                        if attn_grace >= 0:
+                            continue
                     if grace < 0:
                         break
 
@@ -869,9 +884,30 @@ def gguf_metadata(path) -> dict:
             if isinstance(arch, str):
                 out["ctx"] = kv.get(f"{arch}.context_length")
                 out["blocks"] = kv.get(f"{arch}.block_count")
+                embed = kv.get(f"{arch}.embedding_length")
+                heads = kv.get(f"{arch}.attention.head_count")
+                heads_kv = kv.get(f"{arch}.attention.head_count_kv")
+                # some models store head_count_kv as an array (per-layer); take the first
+                if isinstance(heads_kv, int):
+                    out["heads_kv"] = heads_kv
+                elif isinstance(heads_kv, (list, tuple)) and heads_kv:
+                    out["heads_kv"] = heads_kv[0]
+                else:
+                    out["heads_kv"] = None
+                out["heads"] = heads if isinstance(heads, int) else None
+                out["embed"] = embed if isinstance(embed, int) else None
+                k_len = kv.get(f"{arch}.attention.key_length")
+                v_len = kv.get(f"{arch}.attention.value_length")
+                if not isinstance(k_len, int) and isinstance(embed, int) and isinstance(heads, int) and heads:
+                    k_len = embed // heads
+                out["k_len"] = k_len if isinstance(k_len, int) else None
+                out["v_len"] = (v_len if isinstance(v_len, int)
+                                else (k_len if isinstance(k_len, int) else None))
             else:
                 out["ctx"] = None
                 out["blocks"] = None
+                out["heads"] = out["heads_kv"] = out["embed"] = None
+                out["k_len"] = out["v_len"] = None
             # MoE detection WITHOUT tensor parsing: the size_label "NNB-AxB"
             # pattern (total-active params) or an explicit expert-count KV.
             # A MoE model fits a small GPU only with expert offload

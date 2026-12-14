@@ -24,7 +24,8 @@ from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QGroupBox, QLineEdit, QPushButton, QLabel, QComboBox,
     QTextEdit, QListWidget, QListWidgetItem, QCheckBox, QFileDialog,
-    QMessageBox, QInputDialog, QDialog, QMenu,
+    QMessageBox, QInputDialog, QDialog, QMenu, QTableWidget, QTableWidgetItem,
+    QAbstractItemView,
 )
 
 # --- Paths ---
@@ -450,6 +451,124 @@ def post_warmup(url: str, payload: dict, timeout: float = 900.0) -> tuple[bool, 
         return False, f"{type(e).__name__}: {str(e)[:80]}", time.time() - t0
 
 
+CTX_CHOICES = (65536, 98304, 131072, 196608, 262144)
+CTX_FIT_MARGIN_MB = 600      # our measured VRAM-edge law: below this the same config swings
+CTX_TIGHT_MARGIN_MB = 200    # below this the driver already spills
+KV_BITS = {"f16": 16.0, "bf16": 16.0, "q8_0": 8.5, "q5_1": 6.0, "q5_0": 5.5,
+           "q4_1": 5.0, "q4_0": 4.5, "iq4_nl": 4.5, "q2_k": 2.5, "seal2": 2.5, "seal": 2.5}
+
+
+def ctx_flag(engine_id: str) -> str:
+    """The context flag of that engine: seppia takes --ctx, the llama.cpp family takes -c."""
+    return "--ctx" if engine_id == "seppia" else "-c"
+
+
+def ctx_from_params(params: str) -> int | None:
+    m = re.search(r"(?:^|\s)(?:-c|--ctx)[\s=]+(\d+)", params or "")
+    return int(m.group(1)) if m else None
+
+
+def rewrite_ctx(params: str, ctx: int, engine_id: str) -> str:
+    """Set the context in an argv string, keeping every other flag byte-identical."""
+    flag = ctx_flag(engine_id)
+    text = params or ""
+    pat = re.compile(r"(^|\s)(?:-c|--ctx)([\s=]+)(\d+)")
+    if pat.search(text):
+        return pat.sub(lambda m: f"{m.group(1)}{flag}{m.group(2)}{ctx}", text, count=1)
+    return (text.rstrip() + f" {flag} {ctx}").strip()
+
+
+def kv_kind(params: str, engine_id: str) -> str:
+    p = params or ""
+    m = re.search(r"(?:-ctk|--cache-type-k)[\s=]+([a-z0-9_]+)", p)
+    if m:
+        return m.group(1)
+    m = re.search(r"kv=([a-z0-9_]+)", p)
+    if m:
+        return m.group(1)
+    return "f16"
+
+
+def kv_mib_per_1k(meta: dict, kind: str) -> float | None:
+    """Upper bound of KV growth per 1024 tokens from the GGUF shape.
+
+    blocks is an upper bound on attention layers: hybrid models (qwen4exp: GDN layers plus a
+    few attention layers) hold KV only for the attention subset, so real growth is smaller.
+    """
+    blocks, hkv = meta.get("blocks"), meta.get("heads_kv")
+    kl, vl = meta.get("k_len"), meta.get("v_len")
+    if not all(isinstance(v, int) and v > 0 for v in (blocks, hkv, kl, vl)):
+        return None
+    bits = KV_BITS.get(kind, 16.0)
+    return blocks * hkv * (kl + vl) * (bits / 8.0) * 1024 / 2**20
+
+
+def log_kv_mib_per_1k(text: str) -> float | None:
+    """KV growth from an engine's own log line.
+
+    seppia: `qwen4: kv-grow VMM 16384/262144 tokens mapped (120/850 MiB)` -> 850 MiB at 262144.
+    llama.cpp: `llama_kv_cache: CUDA0 KV buffer size = 1234.56 MiB` needs the context, which the
+    caller knows, so only seppia's self-contained form is parsed here.
+    """
+    m = re.search(r"kv-grow[^\n]*?/(\d+) tokens mapped \(\d+/(\d+) MiB\)", text or "")
+    if not m:
+        return None
+    tokens, mapped = int(m.group(1)), int(m.group(2))
+    if tokens <= 0 or mapped <= 0:
+        return None
+    return mapped * 1024 / tokens
+
+
+def context_options(model: str, engine_id: str, params: str, total_mb: int,
+                    records: dict | None = None, meta: dict | None = None,
+                    log_text: str = "") -> list[dict]:
+    """One row per candidate context: need, free after it, verdict, and where the number came from."""
+    records = records if records is not None else load_vram_records()
+    points: dict[int, int] = {}
+    for ctx in CTX_CHOICES:
+        key = vram_need_key(model, engine_id, rewrite_ctx(params, ctx, engine_id))
+        rec = records.get(key)
+        if isinstance(rec, dict) and isinstance(rec.get("mb"), int):
+            points[ctx] = int(rec["mb"])
+
+    slope_mib_per_token: float | None = None
+    if len(points) >= 2:
+        xs = sorted(points)
+        slope_mib_per_token = (points[xs[-1]] - points[xs[0]]) / (xs[-1] - xs[0])
+    if slope_mib_per_token is None:
+        per1k = log_kv_mib_per_1k(log_text)
+        if per1k:
+            slope_mib_per_token = per1k / 1024
+    if slope_mib_per_token is None and meta:
+        per1k = kv_mib_per_1k(meta, kv_kind(params, engine_id))
+        if per1k:
+            slope_mib_per_token = per1k / 1024
+
+    rows: list[dict] = []
+    for ctx in CTX_CHOICES:
+        if ctx in points:
+            need, source = points[ctx], "measured"
+        elif points and slope_mib_per_token is not None:
+            anchor = min(points, key=lambda c: abs(c - ctx))
+            need = int(round(points[anchor] + slope_mib_per_token * (ctx - anchor)))
+            need = max(need, 0)
+            source = "estimate"
+        else:
+            need, source = None, "unknown"
+        free = (total_mb - need) if (need is not None and total_mb) else None
+        if free is None:
+            verdict = "unknown"
+        elif free >= CTX_FIT_MARGIN_MB:
+            verdict = "fits"
+        elif free >= CTX_TIGHT_MARGIN_MB:
+            verdict = "tight"
+        else:
+            verdict = "spill"
+        rows.append({"ctx": ctx, "need_mb": need, "free_mb": free,
+                     "verdict": verdict, "source": source})
+    return rows
+
+
 def engine_arch_supported(engine_id: str, model: str) -> tuple[bool, str, tuple[str, ...]]:
     """Does this engine implement the model's architecture?
 
@@ -485,6 +604,65 @@ def _classify_seppia_asset(name: str):
     if "cu128" in name:
         return ("bins", "cuda-12.8")
     return None
+
+
+class ContextDialog(QDialog):
+    """Pick a context size with an honest memory budget (F3).
+
+    Rows are measured when vram_records.json has that engine|model|ctx launch, estimated from the
+    nearest measurement plus a KV slope otherwise, and marked unknown when nothing has been run.
+    An estimate is never presented as a measurement.
+    """
+
+    def __init__(self, parent, rows: list[dict], total_mb: int):
+        super().__init__(parent)
+        self.setWindowTitle("Context size and memory")
+        self.setMinimumWidth(660)
+        self.picked: int | None = None
+        self._rows = rows
+        lay = QVBoxLayout(self)
+        info = QLabel(
+            f"GPU total: {total_mb} MB.  Verdicts use our measured VRAM-edge law: "
+            f"600+ MB free = fits, 200-600 = tight (the same config swings in speed), "
+            f"<200 = spill.  'measured' rows come from real launches of this engine and model; "
+            f"'estimate' extrapolates from the nearest measurement with a KV slope; "
+            f"'unknown' needs one launch to calibrate.")
+        info.setWordWrap(True)
+        lay.addWidget(info)
+        table = QTableWidget(len(rows), 5)
+        table.setHorizontalHeaderLabels(["Context", "Need MB", "Free MB", "Verdict", "Source"])
+        table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        table.verticalHeader().setVisible(False)
+        for r, row in enumerate(rows):
+            cells = (f"{row['ctx'] // 1024}K",
+                     "-" if row["need_mb"] is None else str(row["need_mb"]),
+                     "-" if row["free_mb"] is None else str(row["free_mb"]),
+                     row["verdict"], row["source"])
+            for c, val in enumerate(cells):
+                item = QTableWidgetItem(val)
+                if c:
+                    item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                table.setItem(r, c, item)
+        table.resizeColumnsToContents()
+        table.selectRow(0)
+        lay.addWidget(table)
+        self.table = table
+        btns = QHBoxLayout()
+        use = QPushButton("Use selected context")
+        use.clicked.connect(self._use)
+        cancel = QPushButton("Cancel")
+        cancel.clicked.connect(self.reject)
+        btns.addStretch()
+        btns.addWidget(use)
+        btns.addWidget(cancel)
+        lay.addLayout(btns)
+
+    def _use(self):
+        r = self.table.currentRow()
+        if 0 <= r < len(self._rows):
+            self.picked = self._rows[r]["ctx"]
+        self.accept()
 
 
 ENGINES = {
@@ -672,8 +850,13 @@ def save_vram_record(key: str, mb: int, meta: dict):
 
 
 def _ctx_from_params(params: str) -> str:
-    """Context size from a params string, or '?' when absent."""
-    m = re.search(r"(?:^|\s)(?:-c|--ctx-size)\s+(\d+)", params)
+    """Context size from a params string, or '?' when absent.
+
+    Every engine spelling counts: llama.cpp -c, seppia --ctx, and --ctx-size/= forms.
+    Before 2026-12-14 --ctx was missing, so every seppia record collapsed into c? and the
+    guard could hand a 256K measurement to a 64K launch.
+    """
+    m = re.search(r"(?:^|\s)(?:-c|--ctx|--ctx-size)(?:\s|=)+(\d+)", params or "")
     return m.group(1) if m else "?"
 
 
@@ -1602,6 +1785,11 @@ class LLMLauncher(QMainWindow):
         paste_btn.clicked.connect(self._paste_params)
         grp_params_layout.addWidget(paste_btn)
 
+        ctx_btn = QPushButton("Context...")
+        ctx_btn.setToolTip("Pick a context size with a VRAM estimate from real launches")
+        ctx_btn.clicked.connect(self._open_context_picker)
+        grp_params_layout.addWidget(ctx_btn)
+
         main_layout.addWidget(grp_params)
 
         # ── Engine / versions ──
@@ -1731,6 +1919,43 @@ class LLMLauncher(QMainWindow):
         if path:
             self.model_entry.setText(path)
             save_history(path, self.history)
+
+    def _open_context_picker(self):
+        """F3: show memory per candidate context and apply the chosen one."""
+        model = self.model_entry.text().strip()
+        if not model or not Path(model).is_file():
+            QMessageBox.information(self, "Context", "Pick a model file first.")
+            return
+        eng = self._current_engine_id()
+        params = self.params_text.toPlainText()
+        try:
+            total = int((diag.vram_snapshot() or {}).get("total_mb") or 0)
+        except Exception:  # noqa: BLE001
+            total = 0
+        if not total:
+            QMessageBox.information(self, "Context", "VRAM total is unavailable on this system.")
+            return
+        try:
+            meta = diag.gguf_metadata(model) or {}
+        except Exception:  # noqa: BLE001
+            meta = {}
+        log_text = ""
+        try:
+            logs = sorted((SCRIPT_DIR / "logs").glob("*.log"),
+                          key=lambda q: q.stat().st_mtime, reverse=True)
+            if logs:
+                log_text = logs[0].read_text(encoding="utf-8", errors="replace")[-200_000:]
+        except Exception:  # noqa: BLE001
+            pass
+        rows = context_options(model, eng, params, total, meta=meta, log_text=log_text)
+        dlg = ContextDialog(self, rows, total)
+        if not dlg.exec() or not dlg.picked:
+            return
+        self.params_text.setPlainText(rewrite_ctx(params, dlg.picked, eng))
+        chosen = next(r for r in rows if r["ctx"] == dlg.picked)
+        need = "unknown" if chosen["need_mb"] is None else f"{chosen['need_mb']} MB"
+        self._log(f"Context {dlg.picked // 1024}K applied - VRAM need {need} "
+                  f"({chosen['verdict']}, {chosen['source']})")
 
     def _open_library(self):
         """Model library picker: search + fit dots + GGUF metadata."""
@@ -2704,10 +2929,18 @@ class LLMLauncher(QMainWindow):
 
     @staticmethod
     def _is_model_loaded_line(line: str) -> bool:
-        """llama-server markers: 'model loaded' (beellama/upstream) or
-        'listening on http' — both fire when VRAM is fully allocated."""
+        """Load-finished markers for every engine.
+
+        llama.cpp family: 'model loaded' or 'listening on http'.
+        seppia: its banner line 'listen     http://127.0.0.1:8888' and its engine log line
+        'ready for requests' - neither contains 'listening on http', so before 2026-12-14 a
+        seppia launch never recorded a measured VRAM footprint and the guard/F3 stayed on
+        estimates.
+        """
         l = line.lower()
-        return "model loaded" in l or "listening on http" in l
+        return ("model loaded" in l or "listening on http" in l
+                or "ready for requests" in l
+                or bool(re.search(r"\blisten\s+http", l)))
 
     def _stop_server(self):
         """Kill ONLY the process this launcher started (by PID tree).
