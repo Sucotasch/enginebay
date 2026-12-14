@@ -61,7 +61,7 @@ except Exception:
 
 import engine_core
 from engine_core import (  # noqa: E402 - re-exported for the GUI and the tests
-    POOL_FILE, POOL_EVICT_MARGIN_MB, CTX_CHOICES, CTX_FIT_MARGIN_MB, CTX_TIGHT_MARGIN_MB, KV_BITS, FIT_RESERVE_MB, FIT_BUFFER_MB, FIT_UB_BY_ARCH, PARAM_FIELDS, PARAM_FLAG_TO_KEY, VRAM_RECORDS_FILE, _CTX_RE, _CTX_RE_SUB, is_loopback, api_key_suffix, host_policy_problem, _pid_alive, _pid_name, load_pool, prune_pool, save_pool, pool_register, pool_unregister, plan_evictions, terminate_engine_pid, load_vram_records, save_vram_record, vram_need_key, _ctx_from_params, warmup_payload, post_warmup, ctx_flag, ctx_from_params, rewrite_ctx, kv_kind, kv_mib_per_1k, log_kv_mib_per_1k, measured_points, kv_slope, context_options, fit_plan, redact_argv, recent_log_text, parse_params, apply_fields, _argv_tokens, _norm_path, scan_library, library_entries, hf_cache_roots, scan_hf_cache,
+    POOL_FILE, POOL_EVICT_MARGIN_MB, CTX_CHOICES, CTX_FIT_MARGIN_MB, CTX_TIGHT_MARGIN_MB, KV_BITS, FIT_RESERVE_MB, FIT_BUFFER_MB, FIT_UB_BY_ARCH, PARAM_FIELDS, PARAM_FLAG_TO_KEY, VRAM_RECORDS_FILE, _CTX_RE, _CTX_RE_SUB, is_loopback, api_key_suffix, host_policy_problem, _pid_alive, _pid_name, load_pool, prune_pool, save_pool, pool_register, pool_unregister, plan_evictions, terminate_engine_pid, load_vram_records, save_vram_record, vram_need_key, _ctx_from_params, warmup_payload, post_warmup, ctx_flag, ctx_from_params, rewrite_ctx, kv_kind, kv_mib_per_1k, log_kv_mib_per_1k, measured_points, kv_slope, context_options, fit_plan, redact_argv, recent_log_text, parse_params, apply_fields, _argv_tokens, _norm_path, scan_library, library_entries, hf_cache_roots, scan_hf_cache, engine_layout_problem,
 )
 
 # --- Auto-discover Hermes ---
@@ -2646,6 +2646,12 @@ class LLMLauncher(QMainWindow):
 
         # VRAM guard: warn (yellow) or ask (red) before launch. Presets are
         # never modified — the dialog only offers options for this one launch.
+        layout_problem = engine_layout_problem(self._current_engine_id(), arch, model)
+        if layout_problem:
+            self._log("Launch refused: " + layout_problem)
+            QMessageBox.warning(self, "Unsupported GGUF layout", layout_problem)
+            return
+
         vram_state, params = self._vram_guard(model, binary, params, host, port)
         if vram_state == "abort":
             self._log("Launch cancelled (VRAM guard)")
@@ -2767,10 +2773,15 @@ class LLMLauncher(QMainWindow):
             if meta.get("moe"):
                 offload = re.search(r"(--n-cpu-moe|-ot\s|exp=|exps=)", params)
                 if not offload:
-                    self._log(
-                        "MoE model: file ≫ VRAM is EXPECTED — it runs via expert "
-                        "offload. No --n-cpu-moe/-ot flag in params: llama.cpp "
-                        "will spill experts to shared memory (WDDM) and crawl.")
+                    if self._current_engine_id() == "seppia":
+                        self._log(
+                            "MoE model: seppia places experts itself (host spill is bounded by "
+                            "--vram-budget); no --n-cpu-moe flag applies.")
+                    else:
+                        self._log(
+                            "MoE model: file ≫ VRAM is EXPECTED — it runs via expert "
+                            "offload. No --n-cpu-moe/-ot flag in params: llama.cpp "
+                            "will spill experts to shared memory (WDDM) and crawl.")
                     try:
                         self.statusBar().showMessage(
                             "⚠ MoE without expert offload — add --n-cpu-moe or -ot exps=CPU", 15000)

@@ -79,6 +79,9 @@ def main() -> int:
         check("PLE tensor identified", abs(lay["ple_mb"] - 4000 / 2**20) < 1e-6, lay.get("ple_mb"))
         check("block index parsed", lay.get("blocks") == 1 and 0 in lay.get("per_block_mb", {}))
         check("expert per block", abs(lay["expert_per_block_mb"][0] - 144 / 2**20) < 1e-6)
+        check("tensor names are exposed for layout gates",
+              lay.get("names") == ["blk.0.ffn_exps.weight", "blk.0.attn_norm.weight",
+                                    "per_layer_token_embd.weight"], lay.get("names"))
 
         # ---- fit plan with a measured anchor -----------------------------------------
         still = tmp / "still.txt"

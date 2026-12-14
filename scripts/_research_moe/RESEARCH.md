@@ -419,6 +419,37 @@ needle at that depth is retrieved inside a sane time budget.** Speed at 4K says 
   (`--cache-hit`); counting offloaded expert bytes at GPU bandwidth overstates the
   ceiling ~5x, which is how the first version of the script produced 108% "efficiency".
 
+## Inkling 2 Mini follow-up: b13171 vs b12628, template and seppia (2026-12-14)
+
+Same file (`KookiesXy/Inkling-2-Mini-Uncensored-Q4_0-Q8_0.gguf`, 14.52 GiB), same 64K preset
+(`-c 65536 -np 1 -ngl 99 -fa on -t 5 -tb 6 -b 2048 -ub 512 --cache-type-k f16 --cache-type-v f16
+--kv-unified --n-cpu-moe 6 --load-mode none --jinja --temp 1.0 --min-p 0.05 --top-p 0.95 --top-k 64`),
+temp 0:
+
+| Build | load | decode (6x256) | prefill (9.1K) | free / shared after load | QA |
+|---|---:|---:|---:|---:|---|
+| **b13171** | 15.8 s | **39.10 t/s** (38.45-39.25) | **806.6 t/s** | **1196 / 4092 MB** | 24/26 |
+| b12628 | 23.1 s | 25.97 t/s (24.57-26.07) | 556.3 t/s | 164 / 8821 MB | 25/26 |
+
+- **b13171 is the recommendation** (the preset desc now carries these numbers). Both deterministic,
+  0 loops; the pre-#32807 corruption (expert weights in system RAM, fixed in b12642) did not
+  reproduce on this file, but b12628 is the risky build for this preset by construction.
+- **Template:** the GGUF ships a 6867-char Inkling template; `/props` exposes it. Verified plain
+  chat, `chat_template_kwargs {"reasoning_effort": "none"|"high"}` and a real tool call
+  (`get_weather`). No template file or extra launcher flag needed; `--jinja` uses the embedded one.
+- **Needle:** 3/3 at 16K tokens (25% of the 64K preset) in about a minute; 64K prompts remain the
+  20+ min prefill case from the November campaign.
+- **Placement ladder on b13171** (utotune.py, 6 samples each, log
+  _research_moe/inkling_ladder_2026-12.jsonl): --n-cpu-moe 6 **44.84 t/s** vs 8 **27.9 t/s** -
+  the November optimum (6) holds on the newer build; 8 trades ~17 t/s for a flatter prefill.
+- **seppia:** implements `inkling2_loop` but requires the official layout
+  `blk.0.attn_sink.weight`; this GGUF has `blk.*.attn_sink_proj.weight` and exits with
+  "missing tensor blk.0.attn_sink.weight" before serving. The launcher now refuses pre-spawn via
+  `engine_core.engine_layout_problem()` (`LAYOUT_REQUIREMENTS`), tested in
+  `scripts/test_layout_gate.py`. seppia's documented Inkling route (official Safetensors,
+  `dense=int8`, `kv=seal2`, `--vram-budget`) is separate and untested on this 16 GB card; its docs
+  target 24 GiB.
+
 ## THIRD-PARTY ENGINES, measured 2026-11-22 (Strata 0.1.65, NInfer-all 2026-11-22.5)
 
 Both engines were installed and driven on this box. Neither gave a decode gain on the

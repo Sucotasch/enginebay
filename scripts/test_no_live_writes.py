@@ -62,6 +62,7 @@ TESTS = [
     "test_job_tree.py",
     "test_release_tools.py",
     "test_smoke_exit.py",
+    "test_layout_gate.py",
 ]
 # These two read the real library cache and need a real first run (AGENTS.md).
 NEEDS_REAL_LIBRARY = {"test_lib_fit_dots.py", "test_launcher_smoke.py"}

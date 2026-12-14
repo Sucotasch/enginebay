@@ -46,7 +46,7 @@ set QT_QPA_PLATFORM=offscreen && python scripts/test_library_e2e.py
   live-config writes): `test_config_persistence.py`, `test_engine_diag.py`, `test_gguf_meta.py`,
   `test_gguf_moe.py`, `test_health_timer.py`, `test_job_tree.py`, `test_pure_helpers.py`,
   `test_release_tools.py` (needs PyYAML - the profile writer it exercises requires it, so run
-  it with the system Python like `test_pure_helpers.py`), `test_smoke_exit.py`.
+  it with the system Python like `test_pure_helpers.py`), `test_smoke_exit.py`, `test_layout_gate.py`.
   `test_job_tree.py` spawns its own children and hard-kills them (negative control included) — it
   needs neither the GPU nor `model_root`. `test_smoke_exit.py` runs the real `smoke_test.py` against
   a stub OpenAI server on a loopback port (no llama-server needed).
@@ -112,6 +112,20 @@ expert layer wide.
   copied from b12366 — same 13.5 runtime). Quality rationale: it leads Qwen3.8-27B on most
   coding/agentic benchmarks (SWEBench Pro v2 Hard 77.9 vs 73.8, DeepSWE 48.2 vs 42.2) —
   the preset exists for quality, not speed.
+  **2026-12-14 follow-up (b13171 vs b12628, 64K preset, measured):** **b13171 is the build to
+  use** - 39.10 t/s decode (6x256 median) / 806.6 t/s prefill at 9.1K / 1196 MB free / shared
+  4092 MB, against b12628's 25.97 / 556.3 / 164 MB free / shared 8821 MB. Both passed the QA
+  gate (b13171 24/26, b12628 25/26; deterministic, 0 loops) and the pre-#32807 corruption did not
+  reproduce on this file/config, but #32807 (fixed in b12642) is exactly the "experts in system
+  RAM" path this preset uses - do not recommend b12628. Template: the GGUF carries the 6867-char
+  Inkling template (role tokens `<|message_user|>`, `reasoning_effort` map); verified plain chat,
+  `chat_template_kwargs {"reasoning_effort": "none"|"high"}`, and a real `tool_calls`
+  response. Needle 3/3 at 16K (25% of 64K) in about a minute; 64K prompts remain the documented
+  20+ min prefill case. **seppia cannot load this file**: it implements `inkling2_loop` but its
+  loader requires the official `blk.0.attn_sink.weight`, while this Unsloth-style GGUF carries
+  `attn_sink_proj.weight` and exits at load. The launcher now checks `LAYOUT_REQUIREMENTS` in
+  `engine_core.engine_layout_problem()` before spawning and refuses with that exact reason
+  (`scripts/test_layout_gate.py`).
 - **MoE detection must read `{arch}.expert_count`.** Inkling declares
   `size_label = "128x1.8B"` (not `NNB-AxB`) and puts the count at
   `inkling2_loop.expert_count`, which sits AFTER `context_length` — i.e. past the GGUF

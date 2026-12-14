@@ -41,6 +41,11 @@ prefill champions. The cache is in upstream **and** beellama v0.4.9+/v0.5.0 (it 
 (100-tab browser + playing video): `--n-cpu-moe 6` at 96K with **f16 KV** gives **30.3 t/s
 decode (min 29.7 over 3 reps) and ~550 t/s prefill**, worst free VRAM 46 MB with no spill
 (the shipped preset measured **31.4 t/s / 621.5 pp / 231 MB free** on an idle card).
+Re-measured 2026-12-14 with b13171: **39.1 t/s decode / 807 t/s prefill at 9K, 1.2 GB free**
+(b12628: 26.0 / 556 / 164 MB); QA 24-26/26, needle 3/3 at 16K, the GGUF's own Inkling template
+(6867 chars, `reasoning_effort` and tool calls verified). **seppia cannot load this GGUF** - it
+needs the official `blk.0.attn_sink.weight`, while this file carries `attn_sink_proj.weight`; the
+launcher now refuses before launch with that exact reason.
 The preset "(MoE)" ships it. The expert cache is the *wrong* tool for this model — with a
 13.76 GB expert pool, holding 18 of 24 expert layers on the GPU beats caching (cache config:
 17.1 t/s at pp 12.7). It earns its place on quality, not speed: it leads Qwen3.8-27B on most
@@ -123,7 +128,7 @@ spike flips them into spill). Full data: [scripts/_research_moe/RESEARCH.md](scr
 
 ## Quality gates and live verification (2026-12-14)
 
-The launcher ships with 30 standalone test scripts (`scripts/test_*.py`; no pytest, no CI). The
+The launcher ships with 31 standalone test scripts (`scripts/test_*.py`; no pytest, no CI). The
 minimum gate before a commit is: `py_compile` both modules, JSON-parse the configs,
 `test_preset_desc.py`, `test_no_live_writes.py` and the offscreen `test_library_e2e.py`; the full
 set is listed in [AGENTS.md](AGENTS.md#verify-before-committing-minimum-gate).
@@ -176,7 +181,7 @@ enginebay/
 │   ├── probe_hardware.py    ← detect GPU/CPU/RAM
 │   ├── qa_modified_model.py ← QA + determinism gate for a preset/file
 │   ├── test_longctx_needle.py ← needle at 20/55/90% depth
-│   └── test_*.py            ← 30 standalone tests (no pytest; see AGENTS.md)
+│   └── test_*.py            ← 31 standalone tests (no pytest; see AGENTS.md)
 ├── benchmarks/
 │   ├── bench.sh             ← TTFT/TPOT benchmark
 │   └── systematic_bench.py  ← automated config testing

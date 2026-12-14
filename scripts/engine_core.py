@@ -584,6 +584,41 @@ def redact_argv(argv: list[str]) -> list[str]:
     return out
 
 
+# Some engines implement an architecture but only one file layout of it. seppia's inkling2_loop
+# loader requires the official attention-sink parameter; Unsloth-style conversions carry
+# `attn_sink_proj.weight` instead and fail at load with "missing tensor blk.0.attn_sink.weight".
+LAYOUT_REQUIREMENTS = {
+    ("seppia", "inkling2_loop"): ("blk.0.attn_sink.weight",),
+}
+
+
+def engine_layout_problem(engine_id: str, arch: str, model: str,
+                          layout: dict | None = None) -> str | None:
+    """A readable refusal when the installed engine cannot load this file's layout.
+
+    Returns None when the requirement is met or the layout cannot be read (then the engine is the
+    authority). Never guesses: only names actually present in the GGUF tensor table are checked.
+    """
+    required = LAYOUT_REQUIREMENTS.get((engine_id, arch or ""))
+    if not required:
+        return None
+    lay = layout
+    if lay is None:
+        if diag is None:
+            return None
+        lay = diag.gguf_layout(model) or {}
+    names = set(lay.get("names") or [])
+    if not lay.get("ok") or not names:
+        return None
+    if all(n in names for n in required):
+        return None
+    missing = next(n for n in required if n not in names)
+    alt = next((n for n in sorted(names) if n.endswith("attn_sink_proj.weight")), None)
+    hint = f" This file carries {alt} (an Unsloth-style layout)." if alt else ""
+    return (f"{engine_id} cannot load this {arch} GGUF: missing tensor {missing}."
+            f"{hint} Use llama.cpp for this file, or a GGUF with the official layout.")
+
+
 def recent_log_text(max_chars: int = 200_000) -> str:
     """Tail of the newest engine log, for the KV-slope evidence in F3/F4. Never raises."""
     try:

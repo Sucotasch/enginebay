@@ -851,6 +851,7 @@ def gguf_layout(path, max_header_bytes: int = 128 << 20) -> dict:
             expert = 0
             ple_bytes = 0
             unknown_types: set[int] = set()
+            names: list[str] = []
             for _ in range(tensors):
                 name = s()
                 if name is None:
@@ -869,6 +870,8 @@ def gguf_layout(path, max_header_bytes: int = 128 << 20) -> dict:
                     return out
                 if u(8) is None:      # tensor offset, not needed
                     return out
+                if name and len(names) < 5000:
+                    names.append(name)
                 nbytes = ggml_type_bytes(tid, elements)
                 if nbytes is None:
                     unknown_types.add(tid)
@@ -900,6 +903,7 @@ def gguf_layout(path, max_header_bytes: int = 128 << 20) -> dict:
                 "expert_per_block_mb": {i: expert_by_block.get(i, 0) / 2**20
                                         for i in sorted(expert_by_block)},
                 "unknown_types": sorted(unknown_types),
+                "names": names,
             })
             return out
     except Exception:  # noqa: BLE001 - a diagnostic never raises
