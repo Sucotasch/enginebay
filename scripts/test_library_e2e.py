@@ -42,6 +42,7 @@ def main() -> int:
     root = HERE / "_libtest_tmp"
     if root.exists():
         shutil.rmtree(root, ignore_errors=True)
+        shutil.rmtree(HERE / "_libtest_hf", ignore_errors=True)
     root.mkdir(parents=True, exist_ok=True)
     try:
         copied = []
@@ -64,6 +65,8 @@ def main() -> int:
         # with the temp-root library (this is how test cache contaminated the
         # user's config once). Point CONFIG_FILE at a scratch file instead.
         real_config_file = launcher.CONFIG_FILE
+        real_hf_roots = launcher.hf_cache_roots
+        launcher.hf_cache_roots = lambda env=None: []
         scratch_cfg = HERE / "_libtest_tmp_config.json"
         launcher.CONFIG_FILE = scratch_cfg
         try:
@@ -161,9 +164,26 @@ def main() -> int:
             for p in lib:
                 assert Path(p).exists(), f"cached path missing: {p}"
 
+            # 8) HF cache entries are listed in place and survive Rescan
+            hub = HERE / "_libtest_hf" / "models--org--repo" / "snapshots" / "s"
+            shutil.rmtree(HERE / "_libtest_hf", ignore_errors=True)
+            hub.mkdir(parents=True)
+            (hub / "hf.gguf").write_bytes(b"GGUF" + b"h" * 32)
+            launcher.hf_cache_roots = lambda env=None: [HERE / "_libtest_hf"]
+            cfg2 = {"model_root": str(root), "library": {}}
+            dlg2 = launcher.ModelLibraryDialog(cfg2, records)
+            labels = [dlg2.list_w.item(i).text() for i in range(dlg2.list_w.count())]
+            assert any("[HF]" in s for s in labels), labels
+            dlg2._rescan()
+            labels = [dlg2.list_w.item(i).text() for i in range(dlg2.list_w.count())]
+            assert any("[HF]" in s for s in labels), f"HF entry lost after Rescan: {labels}"
+            dlg2.close()
+            launcher.hf_cache_roots = lambda env=None: []
+
             print("ALL OK")
             return 0
         finally:
+            launcher.hf_cache_roots = real_hf_roots
             launcher.CONFIG_FILE = real_config_file
             scratch_cfg.unlink(missing_ok=True)
     finally:

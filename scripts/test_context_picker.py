@@ -141,6 +141,16 @@ def main() -> int:
     check("200 MB free is tight", verdict_for(200) == "tight")
     check("199 MB free spills", verdict_for(199) == "spill")
 
+    # --ctx-size is llama-server's long spelling and must behave exactly like -c
+    check("ctx_from_params understands --ctx-size",
+          launcher.ctx_from_params("--ctx-size 131072 --jinja") == 131072)
+    got = launcher.rewrite_ctx("--ctx-size 131072 --jinja", 65536, "llama.cpp")
+    check("rewrite_ctx replaces --ctx-size instead of appending a second flag",
+          got == "-c 65536 --jinja", got)
+    check("record key understands --ctx-size",
+          launcher.vram_need_key("m.gguf", "llama.cpp", "--ctx-size 4096")
+          == "llama.cpp|m.gguf|c4096")
+
     print("\n" + ("ALL OK" if not fails else f"FAILURES ({len(fails)}): {fails}"))
     return 1 if fails else 0
 

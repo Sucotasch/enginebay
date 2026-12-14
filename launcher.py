@@ -594,7 +594,7 @@ def ctx_flag(engine_id: str) -> str:
 
 
 def ctx_from_params(params: str) -> int | None:
-    m = re.search(r"(?:^|\s)(?:-c|--ctx)[\s=]+(\d+)", params or "")
+    m = _CTX_RE.search(params or "")
     return int(m.group(1)) if m else None
 
 
@@ -602,9 +602,8 @@ def rewrite_ctx(params: str, ctx: int, engine_id: str) -> str:
     """Set the context in an argv string, keeping every other flag byte-identical."""
     flag = ctx_flag(engine_id)
     text = params or ""
-    pat = re.compile(r"(^|\s)(?:-c|--ctx)([\s=]+)(\d+)")
-    if pat.search(text):
-        return pat.sub(lambda m: f"{m.group(1)}{flag}{m.group(2)}{ctx}", text, count=1)
+    if _CTX_RE_SUB.search(text):
+        return _CTX_RE_SUB.sub(lambda m: f"{m.group(1)}{flag}{m.group(2)}{ctx}", text, count=1)
     return (text.rstrip() + f" {flag} {ctx}").strip()
 
 
@@ -649,30 +648,42 @@ def log_kv_mib_per_1k(text: str) -> float | None:
     return mapped * 1024 / tokens
 
 
+def measured_points(records: dict, model: str, engine_id: str, params: str) -> dict[int, int]:
+    """Contexts we have a real launch for, with their measured delta."""
+    points: dict[int, int] = {}
+    for ctx in CTX_CHOICES:
+        rec = records.get(vram_need_key(model, engine_id, rewrite_ctx(params, ctx, engine_id)))
+        if isinstance(rec, dict) and isinstance(rec.get("mb"), int):
+            points[ctx] = int(rec["mb"])
+    return points
+
+
+def kv_slope(points: dict[int, int], meta: dict | None, params: str, engine_id: str,
+             log_text: str = "") -> tuple[float | None, str]:
+    """MiB per token, from the strongest available evidence, plus where it came from.
+
+    Two or more measurements give the real slope; one measurement plus the engine's own KV log
+    line works too; the GGUF shape is the last resort and an over-estimate for hybrid models.
+    """
+    if len(points) >= 2:
+        xs = sorted(points)
+        return (points[xs[-1]] - points[xs[0]]) / (xs[-1] - xs[0]), f"{len(points)} measured launches"
+    per1k = log_kv_mib_per_1k(log_text)
+    if per1k:
+        return per1k / 1024, "the engine's log line"
+    per1k = kv_mib_per_1k(meta or {}, kv_kind(params, engine_id))
+    if per1k:
+        return per1k / 1024, "the GGUF shape (upper bound)"
+    return None, ""
+
+
 def context_options(model: str, engine_id: str, params: str, total_mb: int,
                     records: dict | None = None, meta: dict | None = None,
                     log_text: str = "") -> list[dict]:
     """One row per candidate context: need, free after it, verdict, and where the number came from."""
     records = records if records is not None else load_vram_records()
-    points: dict[int, int] = {}
-    for ctx in CTX_CHOICES:
-        key = vram_need_key(model, engine_id, rewrite_ctx(params, ctx, engine_id))
-        rec = records.get(key)
-        if isinstance(rec, dict) and isinstance(rec.get("mb"), int):
-            points[ctx] = int(rec["mb"])
-
-    slope_mib_per_token: float | None = None
-    if len(points) >= 2:
-        xs = sorted(points)
-        slope_mib_per_token = (points[xs[-1]] - points[xs[0]]) / (xs[-1] - xs[0])
-    if slope_mib_per_token is None:
-        per1k = log_kv_mib_per_1k(log_text)
-        if per1k:
-            slope_mib_per_token = per1k / 1024
-    if slope_mib_per_token is None and meta:
-        per1k = kv_mib_per_1k(meta, kv_kind(params, engine_id))
-        if per1k:
-            slope_mib_per_token = per1k / 1024
+    points = measured_points(records, model, engine_id, params)
+    slope_mib_per_token, _src = kv_slope(points, meta, params, engine_id, log_text)
 
     rows: list[dict] = []
     for ctx in CTX_CHOICES:
@@ -720,11 +731,9 @@ def fit_plan(model: str, engine_id: str, params: str, ctx: int, total_mb: int,
     keeps its params untouched; an unknown tensor type or missing metadata makes the plan say so
     instead of inventing a layer count.
     """
-    import engine_diag as _diag
-
     records = records if records is not None else load_vram_records()
-    meta = meta if meta is not None else (_diag.gguf_metadata(model) or {})
-    layout = layout if layout is not None else (_diag.gguf_layout(model) or {})
+    meta = meta if meta is not None else (diag.gguf_metadata(model) or {} if diag else {})
+    layout = layout if layout is not None else (diag.gguf_layout(model) or {} if diag else {})
     plan: dict = {"engine": engine_id, "ctx": ctx, "notes": [], "params": params,
                   "ncmoe": None, "predicted_need_mb": None, "predicted_free_mb": None,
                   "measured_need_mb": None, "applies": engine_id != "seppia"}
@@ -736,31 +745,12 @@ def fit_plan(model: str, engine_id: str, params: str, ctx: int, total_mb: int,
         plan["notes"].append("this engine places experts itself - only the context matters here")
         return plan
 
-    # KV at the target context: measured slope wins, metadata is the upper bound.
-    slopes = []
-    for c in CTX_CHOICES:
-        key = vram_need_key(model, engine_id, rewrite_ctx(params, c, engine_id))
-        rec = records.get(key)
-        if isinstance(rec, dict) and isinstance(rec.get("mb"), int):
-            if c == ctx:
-                plan["measured_need_mb"] = int(rec["mb"])
-            slopes.append((c, int(rec["mb"])))
-    kv_mib_per_token = None
-    if len(slopes) >= 2:
-        slopes.sort()
-        kv_mib_per_token = (slopes[-1][1] - slopes[0][1]) / (slopes[-1][0] - slopes[0][0])
-        plan["notes"].append(f"KV slope from {len(slopes)} measured launches")
-    if kv_mib_per_token is None:
-        per1k = log_kv_mib_per_1k(log_text)
-        if per1k:
-            kv_mib_per_token = per1k / 1024
-            plan["notes"].append("KV slope from the engine's log line")
-    if kv_mib_per_token is None:
-        per1k = kv_mib_per_1k(meta, kv_kind(params, engine_id))
-        if per1k:
-            kv_mib_per_token = per1k / 1024
-            plan["notes"].append("KV slope from the GGUF shape (upper bound)")
-    kv_mb = int(round((kv_mib_per_token or 0) * ctx))
+    # KV at the target context: a measured launch pins it; otherwise the shared slope policy.
+    points = measured_points(records, model, engine_id, params)
+    plan["measured_need_mb"] = points.get(ctx)
+    kv_mib_per_token, slope_src = kv_slope(points, meta, params, engine_id, log_text)
+    if slope_src:
+        plan["notes"].append(f"KV slope from {slope_src}")
     cur_ncmoe_m = re.search(r"--n-cpu-moe[\s=]+(\d+)", params or "")
     cur_ncmoe = int(cur_ncmoe_m.group(1)) if cur_ncmoe_m else None
 
@@ -782,6 +772,9 @@ def fit_plan(model: str, engine_id: str, params: str, ctx: int, total_mb: int,
     plan["expert_layers"] = n_expert
     plan["per_layer_mb"] = int(round(per_layer))
 
+    # KV: a measured launch at this context pins it exactly (back-out); otherwise the slope;
+    # otherwise there is no honest way to size the split, so say so instead of assuming zero.
+    kv_mb: int | None = None
     if plan.get("measured_need_mb") is not None and cur_ncmoe is not None:
         gpu_measured = max(0, n_expert - cur_ncmoe)
         kv_backed = plan["measured_need_mb"] - nonexpert - gpu_measured * per_layer - FIT_BUFFER_MB
@@ -790,12 +783,21 @@ def fit_plan(model: str, engine_id: str, params: str, ctx: int, total_mb: int,
             plan["notes"].append(
                 f"KV backed out from the measured launch at this context "
                 f"({plan['measured_need_mb']} MB with --n-cpu-moe {cur_ncmoe}): {kv_mb} MB")
+    if kv_mb is None and kv_mib_per_token is not None:
+        kv_mb = int(round(kv_mib_per_token * ctx))
+    if kv_mb is None:
+        plan["notes"].append("KV size unknown (no measurement, no engine log, no GGUF shape) - "
+                             "refusing to size the expert split")
+        plan["ncmoe"] = None
+        plan["params"] = ""
+        return plan
     plan["kv_mb"] = kv_mb
 
     budget = total_mb - FIT_RESERVE_MB - kv_mb - FIT_BUFFER_MB - nonexpert
     if budget <= 0:
         plan["notes"].append("no VRAM left for experts - run at a smaller context or use a smaller quant")
         plan["ncmoe"] = n_expert
+        plan["params"] = ""
         return plan
     gpu_layers = min(n_expert, int(budget // per_layer))
     ncmoe = n_expert - gpu_layers
@@ -817,8 +819,6 @@ def fit_plan(model: str, engine_id: str, params: str, ctx: int, total_mb: int,
         if "-ub " not in out:
             out = out.rstrip() + " " + ub_opt
     plan["params"] = " ".join(out.split())
-    if plan["notes"]:
-        plan["notes"].append("")
     plan["notes"].append(
         f"{n_expert} expert layers x {per_layer:.0f} MB, {gpu_layers} on the GPU -> "
         f"--n-cpu-moe {ncmoe}; KV {kv_mb} MB, non-expert {nonexpert:.0f} MB, buffer {FIT_BUFFER_MB} MB")
@@ -965,6 +965,18 @@ def is_loopback(host: str) -> bool:
     if h in ("localhost", "::1", "0:0:0:0:0:0:0:1"):
         return True
     return bool(re.match(r"^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$", h))
+
+
+def api_key_suffix(params: str, host: str, api_key: str) -> str:
+    """`--api-key K` only when the bind is exposed and the string does not already carry one.
+
+    Loopback never gets a key (local agents are the whole point), and a second `--api-key` in the
+    same command line would accumulate across launches.
+    """
+    key = (api_key or "").strip()
+    if not key or is_loopback(host) or "--api-key" in (params or ""):
+        return ""
+    return f"--api-key {key}"
 
 
 def host_policy_problem(host: str, api_key: str = "") -> str | None:
@@ -1342,6 +1354,12 @@ def save_vram_record(key: str, mb: int, meta: dict):
         pass
 
 
+# Every flag a server accepts for the context. One regex so the record key, the planner and
+# the field editor can never disagree about what "the context" is.
+_CTX_RE = re.compile(r"(?:^|\s)(?:-c|--ctx|--ctx-size)(?:[\s=]+)(\d+)")
+_CTX_RE_SUB = re.compile(r"(^|\s)(?:-c|--ctx|--ctx-size)([\s=]+)(\d+)")
+
+
 def _ctx_from_params(params: str) -> str:
     """Context size from a params string, or '?' when absent.
 
@@ -1349,7 +1367,7 @@ def _ctx_from_params(params: str) -> str:
     Before 2026-12-14 --ctx was missing, so every seppia record collapsed into c? and the
     guard could hand a 256K measurement to a 64K launch.
     """
-    m = re.search(r"(?:^|\s)(?:-c|--ctx|--ctx-size)(?:\s|=)+(\d+)", params or "")
+    m = _CTX_RE.search(params or "")
     return m.group(1) if m else "?"
 
 
@@ -1445,6 +1463,38 @@ def scan_library(root: Path) -> list[dict]:
     except Exception:
         pass
     return out
+
+
+def redact_argv(argv: list[str]) -> list[str]:
+    """Hide api-key values before a command line reaches a log or the GUI."""
+    out: list[str] = []
+    hide = False
+    for tok in argv:
+        if hide:
+            out.append("***")
+            hide = False
+            continue
+        if tok == "--api-key":
+            out.append(tok)
+            hide = True
+            continue
+        if tok.startswith("--api-key="):
+            out.append("--api-key=***")
+            continue
+        out.append(tok)
+    return out
+
+
+def recent_log_text(max_chars: int = 200_000) -> str:
+    """Tail of the newest engine log, for the KV-slope evidence in F3/F4. Never raises."""
+    try:
+        logs = sorted((SCRIPT_DIR / "logs").glob("*.log"),
+                      key=lambda q: q.stat().st_mtime, reverse=True)
+        if logs:
+            return logs[0].read_text(encoding="utf-8", errors="replace")[-max_chars:]
+    except Exception:  # noqa: BLE001
+        pass
+    return ""
 
 
 def hf_cache_roots(env: dict | None = None) -> list[Path]:
@@ -2083,7 +2133,7 @@ class ModelLibraryDialog(QDialog):
         self._invalidate()
         self.meta_lbl.setText("Scanning...")
         QApplication.processEvents()
-        entries = scan_library(Path(self.root))
+        entries = library_entries(Path(self.root), include_hf=self.hf_cb.isChecked())
         lib: dict[str, dict] = {}
         for e in entries:
             meta = None
@@ -2593,32 +2643,32 @@ class LLMLauncher(QMainWindow):
             self.params_text.setPlainText(dlg.result_params)
             self._log("Parameters edited as fields (unmodelled flags preserved)")
 
-    def _open_fit_planner(self):
-        """F4: size the expert split and batch options for the chosen context."""
+    def _plan_inputs(self, title: str):
+        """Shared preamble for the Fit/Context pickers: (model, engine, params, total) or None."""
         model = self.model_entry.text().strip()
         if not model or not Path(model).is_file():
-            QMessageBox.information(self, "Fit", "Pick a model file first.")
-            return
-        eng = self._current_engine_id()
-        params = self.params_text.toPlainText()
-        ctx = ctx_from_params(params) or 131072
+            QMessageBox.information(self, title, "Pick a model file first.")
+            return None
         try:
-            total = int((diag.vram_snapshot() or {}).get("total_mb") or 0)
+            total = int((diag.vram_snapshot() or {}).get("total_mb") or 0) if diag else 0
         except Exception:  # noqa: BLE001
             total = 0
         if not total:
-            QMessageBox.information(self, "Fit", "VRAM total is unavailable on this system.")
+            QMessageBox.information(self, title, "VRAM total is unavailable on this system.")
+            return None
+        return model, self._current_engine_id(), self.params_text.toPlainText(), total
+
+    def _open_fit_planner(self):
+        """F4: size the expert split and batch options for the chosen context."""
+        inputs = self._plan_inputs("Fit")
+        if inputs is None:
             return
-        log_text = ""
-        try:
-            logs = sorted((SCRIPT_DIR / "logs").glob("*.log"),
-                          key=lambda q: q.stat().st_mtime, reverse=True)
-            if logs:
-                log_text = logs[0].read_text(encoding="utf-8", errors="replace")[-200_000:]
-        except Exception:  # noqa: BLE001
-            pass
-        plan = fit_plan(model, eng, params, ctx, total, meta=diag.gguf_metadata(model) or {},
-                        layout=diag.gguf_layout(model) or {}, log_text=log_text)
+        model, eng, params, total = inputs
+        ctx = ctx_from_params(params) or 131072
+        meta = diag.gguf_metadata(model) or {} if diag else {}
+        plan = fit_plan(model, eng, params, ctx, total, meta=meta,
+                        layout=diag.gguf_layout(model) or {} if diag else {},
+                        log_text=recent_log_text())
         if not plan.get("applies"):
             plan["notes"].append("This engine ignores --n-cpu-moe: nothing to apply but the context.")
         dlg = FitDialog(self, plan)
@@ -2629,32 +2679,12 @@ class LLMLauncher(QMainWindow):
 
     def _open_context_picker(self):
         """F3: show memory per candidate context and apply the chosen one."""
-        model = self.model_entry.text().strip()
-        if not model or not Path(model).is_file():
-            QMessageBox.information(self, "Context", "Pick a model file first.")
+        inputs = self._plan_inputs("Context")
+        if inputs is None:
             return
-        eng = self._current_engine_id()
-        params = self.params_text.toPlainText()
-        try:
-            total = int((diag.vram_snapshot() or {}).get("total_mb") or 0)
-        except Exception:  # noqa: BLE001
-            total = 0
-        if not total:
-            QMessageBox.information(self, "Context", "VRAM total is unavailable on this system.")
-            return
-        try:
-            meta = diag.gguf_metadata(model) or {}
-        except Exception:  # noqa: BLE001
-            meta = {}
-        log_text = ""
-        try:
-            logs = sorted((SCRIPT_DIR / "logs").glob("*.log"),
-                          key=lambda q: q.stat().st_mtime, reverse=True)
-            if logs:
-                log_text = logs[0].read_text(encoding="utf-8", errors="replace")[-200_000:]
-        except Exception:  # noqa: BLE001
-            pass
-        rows = context_options(model, eng, params, total, meta=meta, log_text=log_text)
+        model, eng, params, total = inputs
+        meta = diag.gguf_metadata(model) or {} if diag else {}
+        rows = context_options(model, eng, params, total, meta=meta, log_text=recent_log_text())
         dlg = ContextDialog(self, rows, total)
         if not dlg.exec() or not dlg.picked:
             return
@@ -3220,9 +3250,8 @@ class LLMLauncher(QMainWindow):
             self._log("Launch refused: " + problem)
             QMessageBox.warning(self, "Host policy", problem)
             return
-        if api_key and not is_loopback(host):
-            params = (params.rstrip() + f" --api-key {api_key}").strip()
-            self._log("Host policy: api_key passed to the engine - clients must send it too")
+        # The key is injected at argv time (after the guard may shrink the context), so it
+        # is never persisted into params/config and never duplicated.
 
         # DLL sanity check: a missing load-time dependency makes the process
         # die instantly with 0xC0000135 and no output. Catch it before launch
@@ -3302,8 +3331,12 @@ class LLMLauncher(QMainWindow):
             # (e.g. --chat-template-kwargs "{...}") survive verbatim.
             # An engine may bring its own argv shape (seppia: `serve <model> --port N`, no -m).
             builder = ENGINES.get(self._current_engine_id(), {}).get("build_argv") or default_engine_argv
-            argv = builder(binary, model, params, host, port)
-            self._log(f"Launching: {' '.join(argv)}")
+            suffix = api_key_suffix(params, host, api_key)
+            launch_params = f"{params.rstrip()} {suffix}".strip() if suffix else params
+            if suffix:
+                self._log("Host policy: api_key passed to the engine - clients must send it too")
+            argv = builder(binary, model, launch_params, host, port)
+            self._log(f"Launching: {' '.join(redact_argv(argv))}")
             self.process = subprocess.Popen(
                 argv,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,

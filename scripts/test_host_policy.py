@@ -68,6 +68,19 @@ def main() -> int:
     check("doctor: exposed with a key warns (clients must carry it)",
           st.get("config.host") == doctor.WARN, st)
 
+    # ---- the api-key suffix: one key, exposed binds only, redacted in logs ----------
+    check("loopback gets no api-key suffix", launcher.api_key_suffix("-c 1", "127.0.0.1", "k") == "")
+    check("an exposed bind gets exactly one suffix",
+          launcher.api_key_suffix("-c 1", "0.0.0.0", "k") == "--api-key k")
+    check("an existing api-key is never duplicated",
+          launcher.api_key_suffix("-c 1 --api-key old", "0.0.0.0", "k") == "")
+    check("an empty key adds nothing", launcher.api_key_suffix("-c 1", "0.0.0.0", "  ") == "")
+    check("the launch log hides the key value",
+          launcher.redact_argv(["srv", "--api-key", "secret", "-c", "1"])
+          == ["srv", "--api-key", "***", "-c", "1"])
+    check("an inline api-key is hidden too",
+          launcher.redact_argv(["srv", "--api-key=secret"]) == ["srv", "--api-key=***"])
+
     print("\n" + ("ALL OK" if not fails else f"FAILURES ({len(fails)}): {fails}"))
     return 1 if fails else 0
 

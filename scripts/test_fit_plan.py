@@ -148,6 +148,25 @@ def main() -> int:
         import shutil
         shutil.rmtree(tmp, ignore_errors=True)
 
+        # no measured point, no log line, no KV shape: refusing beats assuming zero
+        blind_layout = {"ok": True, "nonexpert_mb": 1500.0, "ple_mb": 0.0,
+                        "expert_per_block_mb": {i: 500.0 for i in range(40)}}
+        blind = launcher.fit_plan(model, "llama.cpp", "-c 131072 --n-cpu-moe 22",
+                                  131072, 16063, records={}, meta={}, layout=blind_layout)
+        check("no KV evidence: no layer count is invented",
+              blind["ncmoe"] is None and blind["params"] == "", (blind["ncmoe"], blind["params"]))
+        check("no KV evidence: the reason is stated", any("KV" in n for n in blind["notes"]),
+              blind["notes"][:2])
+
+        # a measured launch alone is enough evidence (back-out), so it must still plan
+        measured_only = {"llama.cpp|m.gguf|c131072": {"mb": 14000}}
+        backed = launcher.fit_plan("m.gguf", "llama.cpp", "-c 131072 --n-cpu-moe 22",
+                                   131072, 16063, records=measured_only, meta={},
+                                   layout={"ok": True, "nonexpert_mb": 1500.0, "ple_mb": 0.0,
+                                           "expert_per_block_mb": {i: 500.0 for i in range(40)}})
+        check("a measured launch is enough to back KV out", backed["ncmoe"] is not None
+              and backed["params"], backed["notes"][:2])
+
     print("\n" + ("ALL OK" if not fails else f"FAILURES ({len(fails)}): {fails}"))
     return 1 if fails else 0
 

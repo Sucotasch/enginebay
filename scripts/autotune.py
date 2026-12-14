@@ -92,6 +92,16 @@ def median(values: list[float]) -> float:
     return s[mid] if len(s) % 2 else (s[mid - 1] + s[mid]) / 2.0
 
 
+def record_result(evaluated: list[tuple[dict, float]], cfg: dict, res: dict) -> None:
+    """Consume the trial even when it failed.
+
+    A failing config (server would not start, empty output) used to be left out of evaluated, so
+    the sampler proposed it again and burned the remaining budget. Recording it with score -1 keeps
+    it out of the good set and out of future proposals.
+    """
+    evaluated.append((dict(cfg), float(res.get("median") or 0.0) if res.get("ok") else -1.0))
+
+
 def _distance(a: dict, b: dict) -> float:
     keys = set(a) | set(b)
     if not keys:
@@ -309,8 +319,7 @@ def main() -> int:
             f.write(json.dumps(row, ensure_ascii=False) + "\n")
         print(f"  trial {trial + 1}: {cfg} -> "
               + (f"{row['median_ts']} t/s" if res.get("ok") else f"FAILED ({row['error']})"))
-        if res.get("ok"):
-            evaluated.append((cfg, float(res.get("median") or 0.0)))
+        record_result(evaluated, cfg, res)
 
     if not evaluated:
         print("no successful trial")

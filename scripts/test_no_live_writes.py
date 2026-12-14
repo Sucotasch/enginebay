@@ -32,6 +32,18 @@ LIVE_FILES = [
     Path.home() / ".hermes" / "config.yaml",
     Path.home() / ".dsh" / "settings.yaml",
 ]
+# The launcher writes the DSH provider into the profile patch on this install, not into
+# settings.yaml (measured 2026-12-14). Watch whichever file actually exists, or the guard
+# would miss the file a future test could corrupt.
+try:
+    sys.path.insert(0, str(REPO))
+    import launcher as _launcher  # noqa: E402
+
+    _dsh = _launcher.find_dsh_settings()
+    if _dsh is not None and _dsh not in LIVE_FILES:
+        LIVE_FILES.append(_dsh)
+except Exception:  # noqa: BLE001 - the guard must not fail because launcher cannot import
+    pass
 
 # Every standalone test that must be write-free. test_vram_e2e.py is excluded on
 # purpose: it needs the GPU and the real model, and it touches live configs by
@@ -53,6 +65,12 @@ TESTS = [
 ]
 # These two read the real library cache and need a real first run (AGENTS.md).
 NEEDS_REAL_LIBRARY = {"test_lib_fit_dots.py", "test_launcher_smoke.py"}
+NEEDS_YAML = {"test_pure_helpers.py", "test_release_tools.py"}
+try:
+    import yaml as _yaml  # noqa: E402,F401
+    HAVE_YAML = True
+except Exception:  # noqa: BLE001
+    HAVE_YAML = False
 
 
 def snap() -> dict[str, tuple[int, str]]:
@@ -93,6 +111,10 @@ def main() -> int:
         script = HERE / name
         if not script.exists():
             failures.append(f"{name}: script missing")
+            continue
+        if name in NEEDS_YAML and not HAVE_YAML:
+            skipped.append(f"{name} (PyYAML missing in this interpreter)")
+            print(f"  {name}: SKIP - needs PyYAML (run with the system Python for full coverage)")
             continue
         if name in NEEDS_REAL_LIBRARY and not have_root:
             skipped.append(f"{name} (model_root unset or missing on disk)")

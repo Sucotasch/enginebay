@@ -671,6 +671,54 @@ summarize semantics) - no GPU and no live config needed.
 First thing it caught on this box: the DSH config path above, i.e. a client sync that had been
 silently doing nothing for this install.
 
+## Audit of the F1-F10 changes (2026-12-14): findings and fixes
+
+A full read of the unpushed code (not the commit messages) plus a scenario harness found real
+defects. Every one is fixed and pinned by a committed test.
+
+- **`--ctx-size` was a blind spot.** `ctx_from_params`/`rewrite_ctx` (F3) matched `-c` and `--ctx`
+  only, while the record key and the field editor knew `--ctx-size`; a preset using the long spelling
+  would have had a second `-c` appended and a wrong `vram_records` key. One shared `_CTX_RE` now
+  serves every path, and `rewrite_ctx` replaces the long spelling instead of appending.
+- **The api-key could leak and accumulate.** `_start_server` appended `--api-key` to `params`
+  before the guard, so the key was (a) persisted into `launcher_config.json` and re-restored into
+  the GUI on the next start, (b) appended again on every non-loopback launch, and (c) printed in
+  full by the `Launching:` log line. Now `api_key_suffix()` adds it once at argv build time only
+  (never on loopback, never when one is already present), the config keeps the user's clean params,
+  and `redact_argv()` hides the value in the log.
+- **`fit_plan` could plan with KV = 0.** With no measured point, no engine log line and no GGUF KV
+  shape it silently assumed zero KV and proposed a layer count; a plan with no room returned the
+  original params and left "Apply" enabled. Now a measured back-out or a slope is required,
+  otherwise it refuses with the reason and clears the params; the no-room path clears them too.
+- **`Rescan` dropped the HF cache.** The dialog's first open rescans when the library cache is empty,
+  and `_rescan` rebuilt from `scan_library(root)` alone, so `[HF]` rows vanished immediately (or on
+  any manual Rescan) while the checkbox claimed they were included. `_rescan` now uses
+  `library_entries(..., include_hf=checkbox)`, and `test_library_e2e.py` pins open + rescan.
+- **The autotuner retried broken configs.** Failures were left out of `evaluated`, so the sampler
+  could propose the same failing config again and burn the budget. `record_result()` consumes every
+  trial with a losing score, tested.
+- **The live-write guard missed the file we actually write.** `test_no_live_writes.py` watched
+  `~/.dsh/settings.yaml` (absent here) and not `profiles/desktop/cordis.patch.yml`; it also failed
+  on the two PyYAML-dependent tests when run with the venv interpreter. It now watches the
+  discovered DSH profile and skips the PyYAML tests honestly (run it with the system Python for full
+  coverage).
+- **KV policy existed twice.** `context_options` and `fit_plan` duplicated the measured-fit →
+  log-line → GGUF-shape ladder; one `kv_slope()`/`measured_points()` pair now serves both, and the
+  two pickers share `_plan_inputs()`.
+- **Preset adoption had a gate gap.** The shipped `--n-cpu-moe 18` was measured for speed but the
+  quality gate had only run on 20/22. Re-ran it on 18: PASS (3/3 QA + deterministic, 49.47 t/s).
+
+Measured after the fixes: unit suite green (21 venv + 2 system-Python scripts), GUI offscreen with
+all four dialogs, scenario harness green (ctx-size, KV refusal, api-key, HF rescan, host policy,
+LRU, warmup, failed-trial), library scan 400 files in ~45 ms, doctor `OK 15 / FAIL 0`, live seppia
+E2E `ALL OK` (`/health` 28 s, chat answered), 13 test scripts with 0 live-config writes.
+
+Remaining structural debt (deliberate, not fixed here): `launcher.py` is now ~4.1k lines. The pure
+logic added by F3-F10 (params parsing, ctx/KV planning, pool registry, HF scanning) could move to a
+`scripts/engine_core.py` with launcher re-exports, which would cut the GUI file by ~700 lines and
+let tests import the logic without Qt. That is a mechanical refactor with a real regression surface;
+it should be its own change, not part of an audit fix.
+
 ## Git rules (user-mandated, 2026-10-10)
 
 **Commits and pushes happen ONLY on an explicit user command.** Finishing a task is not

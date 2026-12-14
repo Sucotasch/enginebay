@@ -87,6 +87,15 @@ def main() -> int:
     all_done = [(c, 1.0) for c in cands]
     check("exhausted grid returns None", exhausted.suggest(all_done) is None)
 
+    # a failing config must not be proposed again (it burned the budget before)
+    import autotune as _at
+    evaluated: list = []
+    _at.record_result(evaluated, {"ncmoe": "3"}, {"ok": False, "error": "boom"})
+    check("a failed trial is recorded with a losing score", evaluated == [({"ncmoe": "3"}, -1.0)])
+    sampler = _at.TpeLite(cands, startup=1)
+    check("a failed config is not proposed again",
+          sampler.suggest(evaluated)["ncmoe"] != "3", sampler.suggest(evaluated))
+
     print("\n" + ("ALL OK" if not fails else f"FAILURES ({len(fails)}): {fails}"))
     return 1 if fails else 0
 
