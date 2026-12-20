@@ -1453,3 +1453,237 @@ only repo metadata and docs were read.
 
 Sources: the three GitHub READMEs, `docs/models.md`/`docs/platforms.md`/`docs/model-file.md`, release
 `build-info.json` and v0.9.0/v0.10.0 release notes, plus the measured runs above.
+
+## 23. Model scout 2026-12-20: Muse Glimmer 1.5 vs Qwen3.8-27B, and Mistral 5 Nano (NemoChonk)
+
+Corrected after the first draft: "Unsloth recommends 17 GB+" is a safe generic figure, not a hard
+limit, and below-Q4 quants are out of scope for us by rule. Real 16 GB reports exist and change the
+conclusion for Muse Glimmer 1.5.
+
+### Muse Glimmer 1.5 (Meta, 2026-12-18; Apache 2.0) - dense 30B, not an MoE
+
+Facts: 30B dense, native multimodal (text/image/video), 1M+ context, reasoning effort
+low/high/xhigh (default xhigh), hybrid attention 13 full layers + 39 SWA-2048 (FP16 KV ~1.6 GiB at
+128K, ~13 GiB at 1M), sampling temp 1.0 / top_p 0.95 / top_k 64. GGUF path only needs llama.cpp.
+**Comparator is Qwen3.8-27B** (our dense flagship, 35.9 t/s @ 96K on ik_llama, gates passed), not
+Qwen4 MoE. Qwen3.8-27B is also Apache 2.0, also native vision (images and video), 262K native
+context extensible to 1M, hybrid Gated DeltaNet. So multimodality/vision is NOT a Muse advantage.
+
+**Real 16 GB runs (not generic calculators):**
+- RTX 5080 16 GB owner (noMasGPUs, 50-round tuning, `Muse-Glimmer-1.5-30B-CoffeyRoast-GGUF`, README):
+  **Unsloth UD-Q4_K_XL** - 13.90 GiB GPU weights after offloading the Q8_0 token embedding to host
+  RAM (`-ot "^token_embd\.weight=CPU"` / `-lm none`), **15,432 MiB live VRAM at 64K + vision**, no
+  DFlash, **53.3 t/s decode**, 12/12 of his unit-test coding tasks, KLD 0.131 vs Q8. Meta's own
+  INT4-Q4_K is the same 13.90 GiB and ~51.7 t/s. The 15.69 GB file size is the on-disk size; the
+  0.70 GiB embedding lives on the host, which is why 64K fits a 16 GB card.
+- **RTX 4070 Ti SUPER 16 GB** (Hassan Horbane, X, 19.12): `Muse-Glimmer-1.5-30B-INT4-Q4_K` +
+  **DFlash enabled**, **43.6 t/s average decode**. Context and exact command were not posted
+  (commenters asked); treat as an existence proof for Q4 + DFlash on our exact GPU, not a benchmark.
+- File sizes at the Q4 floor: Meta INT4 Q4_K / Unsloth UD-Q4_K_XL = 15.69 GB (14.61 GiB);
+  lmstudio-community INT4-Q4_K = 15.686 GB. DFlash-2 for 1.5 is ~1.6-1.9 GB (1.75 GiB NVFP4 or
+  1.88 GB INT4-Q4_K). The enthusiast's own 11.6-11.9 GiB 16 GB editions (CoffeyRoast Espresso /
+  Lungo / Universal / ColdBrew) reach 256K/1M and 120-260 t/s with DFlash, but they use Q3_K on
+  most FFN tensors and NVFP4 - **below the Q4 floor, not considered**.
+- Engine requirement: llama.cpp PR #35153 (Muse 1.5 vision/video, merged 2026-12-18 21:20 UTC) is
+  in nightlies after that; PR #35154 (SWA KV cache types) is still open. Our b13171 is commit
+  88405c1af of 2026-12-10, so update to b13531 (2026-12-20) before any test.
+
+**Benchmarks vs Qwen3.8-27B:**
+- For **1.0**, independent data is unambiguous: llm-stats has Qwen3.8-27B ahead 8/8 shared
+  benchmarks (SWE-Bench Pro, Terminal-Bench 2.1, GPQA, HLE, IFBench, OSWorld, OmniDocBench,
+  CharXiv-R; score 42.1 vs 33.9). An in-house agent eval on an RTX 5090 (wesionary, 15.10) got
+  equal pass counts but Muse 1.0 took ~2.2x longer on coding and ~1.2x on general tasks, used
+  10-20% more steps/tokens, and was inconsistent on an honesty task.
+- Qwen3.8-27B independent/official numbers: AA Intelligence Index 52 at xhigh (AA v4.1.1, Aug 2026;
+  do not compare directly with Muse 1.5's 31 on the current AA page - different index version),
+  Terminal-Bench 4.1 5.6%, Terminal-Bench 2.1 79.8%, GPQA 90.5%, HLE 33.9%, DeepSWE 1.1 42.2,
+  SWE-bench Pro 61.7, AA-LCR 82.0%.
+- Meta's 1.5 numbers (vendor, harness not identical): **Terminal-Bench 4.1 34.9**, **DeepSWE v1.1
+  74.1** (1.0 was 4.4), AutomationBench 65.0 (1.0: 6.8), AA index 31 (xhigh) with 74.5k output
+  tokens/task (median 87.7k). If they hold, 1.5 beats Qwen3.8-27B clearly on the agentic coding
+  boards that Qwen itself scores poorly on; llmbenchmark.ai (20.12) says no benchmark has tested
+  both yet, so it is unverified.
+
+**Verdict:** the barrier was not VRAM - Q4 fits 16 GB at 64K with the embedding offload. The real
+question is the user's bar: does it beat Qwen3.8-27B in anything? Candidate wins are (a) agentic
+coding per vendor numbers, (b) decode speed (43.6 t/s on exactly our GPU with DFlash vs 35.9 on
+Qwen at 96K; 53 t/s on a 5080 without DFlash) and token efficiency. Qwen still wins broad
+knowledge/reasoning and is already deployed with gates. Not downloaded; a test only makes sense
+if we want to challenge Qwen3.8-27B on coding/speed, with b13531 + Q4 + host embedding, at 64K,
+then QA + needle + head-to-head on our own tasks.
+
+### Mistral 5 Nano / NemoChonk-Nano-95B-A7B (Mistral + NVIDIA, 2026-12-17; preview)
+
+95.2B total, 6.7B active MoE (512 experts, 10+1 active, 72 layers, 1 KV head, MLA + 32 Gated
+DeltaProduct layers, MXFP4+FP8, MTP-3, vision), 1M context, reasoning low/high/max, sampling
+1.0/1.0/0.005 min_p. License: Mistral Ecosystem Open-Weight 5 (modified MIT; limits for large
+hosters/companies, free otherwise). Unsloth GGUFs: **Q4_K_XL 53.38 GB** (98.28% top-1, KLD 0.0016),
+Q8_K_XL 58.02 GB lossless; memory guide 64 GB for Q4. **At our Q4 floor it is 53.4 GB - fits 64 GB
+RAM on paper, not 16 GB VRAM.**
+- llama.cpp PR #35028 merged 2026-12-17 22:02 UTC; per AtomicChat / llama.cpp-bc250 it needs a
+  build >= b13358. Our b13171 is 12-10 (commit 88405c1af); stable v1.2.0 is 12-16. Nightly b13531
+  (12-20) has it.
+- `chonk.cpp` (V3sr, MIT, Windows CUDA12.8/Vulkan binaries + install.ps1): pinned llama.cpp with
+  expert cache/prefetch + MTP-2. Its 16 GB tier (RTX A4000, 64 GB+ RAM, **16K context**) runs the
+  49.72 GiB Q8_0-MXFP4 (53.4 GB, same footprint as Q4_K_XL) at **54.4 t/s decode / 1185 t/s prefill**;
+  24 GB tier (3090) 108.2 t/s at 16-32K; 32/48 GB 16-32K; only 96 GB full VRAM. The 16K figure is
+  the documented tested tier, not a proven ceiling: KV is tiny on this model (1 KV head, 32
+  recurrent layers) and 64 GB RAM is the requirement, so 64K on 16 GB is untested and worth a
+  direct test rather than being dismissed on the tier table.
+- Controlled same-host claim: 2.3-2.5x over stock llama.cpp (not 3.5x, which is vs a basic setup);
+  stock `--moe-cache-fit` already captures part (Qwen4 35B on A4000 16 GB: 115.9/131.9 t/s vs
+  111.5/125.4 stock). Nowrap: plausible, not independently reproduced, all numbers author's own
+  receipts. `curl | bash` on Linux; on Windows read `install.ps1` first.
+- Reddit: main thread 1yn4xut (534 pts, 114 comments, 12-17) is mostly hype/memes/name jokes and
+  a parody magnet release; real bits are a metadata dump (1M ctx, 512 experts, 1 KV head,
+  MXFP4+FP8, MTP-3, vision), "no engine support in vLLM/SGLang/llama.cpp at launch" (later PR
+  #35028, PR to antirez/ds4), AA index 35.7 Nano vs 40.4 Flash, and "95B-A7B is great for M5 Max /
+  Strix Halo / 64+12-16 GB owners". No substantive hands-on Reddit review of Nano yet (3 days old);
+  no Reddit report of 16 GB at 64K.
+
+**Fit:** on 16 GB VRAM + 64 GB RAM, Q4 (53.4 GB) is the only in-scope quant and it fits host RAM.
+Speed at 16K is proven (54 t/s on A4000); 64K is the open question - KV math says plausible, the
+tier table says 16K, and no one has published 64K on 16 GB. Test candidates: (1) update llama.cpp
+to b13531, run Q4_K_XL at 16K first; (2) chonk.cpp with `--ctx 65536` on 16 GB, watch expert cache
+vs VRAM; (3) if 64K works at >25-30 t/s with QA/needle pass, Nano becomes a genuine step up in
+quality over Qwen4/Inkling for this card - otherwise it is a 16K quality reference.
+
+### Sources
+Meta blog/model card/AA; Unsloth docs (Muse, NemoChonk); Mistral news/HF card; Hugging Face trees
+(noMasGPUs, lmstudio-community, bartowski, AtomicChat, meta-models); X @hassanhorbane (4070 Ti
+Super); Reddit threads 1vkm42m, 1vkgsum, 1vku03t (Muse 1.0), 1yn4xut (NemoChonk), 1yo6cp1 (title
+only, archive lag); llama.cpp PRs #35028, #35153, #35154; wesionary RTX 5090 agent eval; llm-stats
+1.0 comparison; llmbenchmark 1.5-vs-Qwen page; Qwen3.8-27B card + AA page; chonk.cpp README/Nowrap;
+runaihome 30B VRAM guide (1.0, 24 GB tier).
+
+## 24. Muse Glimmer 1.5 Q4 on our 16 GB card (2026-12-20, measured)
+
+Files: `G:\Ai\Models\Muse-Glimmer-1.5\Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` (14.61 GiB,
+`Q4_K_S`, arch `muse-glimmer`, 52 dense blocks), `dflash-...-INT4-Q4_K.gguf` (1.75 GiB),
+`mmproj-...-INT4.gguf` (1.55 GiB, Q4_1). Engine: fresh llama.cpp **b13531** (1.2.0-dev, 20.12,
+has #35153 Muse 1.5 vision; installed to `llama.cpp/versions/b13531-cuda-13.5`). Docs cache:
+`Docs/New` (Reddit threads + Gemma 4 LiteRT blog).
+
+**Working launch (64K/128K, ~36 t/s):**
+`llama-server -m Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf -c 131072 -np 1 -ngl 99 -fa on -t 5 -tb 6
+-b 2048 -ub 512 -ctk q4_0 -ctv q4_0 -ot "^token_embd\.weight=CPU" -lm none --jinja
+--reasoning-effort low --host 127.0.0.1 --port 8180 --no-webui` (+ `--mmproj ... --no-mmproj-offload
+--image-max-tokens 4096` for vision).
+
+| Test (RTX 4070 Ti SUPER 16 GB) | Result |
+|---|---|
+| load -> /health | 8-17 s; launcher sees the build |
+| decode 6x256, temp 0, effort low, 64K | **35.62** (q8/q4) / **36.26** (q8/q8) / **36.24** (q4/q4) / free 650 MB (q4/q4) |
+| 96K / 128K, q4_0 kv, effort low | **36.15 / 36.14 t/s**, free 476 / 399 MB, shared ~1.1 GB |
+| prefill (4.4K prompt) | 1625-1825 t/s; at 128K ctx, 22.9K prompt 1506 t/s |
+| QA gate (26 tasks) | **26/26** (math 10/10, code 6/6, mcq 10/10), deterministic temp 0, 0 loops |
+| needle 64K (11.5K prompt) | **3/3**, 9.0 s, 1279 t/s prefill |
+| needle 128K (22.9K prompt) | **3/3**, 15.2 s, 1506 t/s prefill |
+| tools / reasoning effort | `get_weather` -> `{"city":"Paris"}`; low and xhigh both accepted (xhigh reasoning 255 chars vs 78) |
+| vision (mmproj CPU) | OCR `HELLO42` correct; 595 image tokens at 4096 cap; **~90 s per image on CPU** (VRAM has no room for mmproj) |
+| f16 KV at 64K | spills: free 105 MB, shared 1.3 GB -> 10.6 t/s decode, 15.8 t/s prefill. Do not use f16 KV here |
+| q8_0 K + q4_0 V | works but llama.cpp warns no FA vector kernel for q8_0-q4_0 (converts to f16, slow): 35.62 t/s |
+| DFlash draft at 64K | **does not fit**: even -ngld 0 + q4 draft KV -> free 107-242 MB, shared 2.8 GB, 5.0 t/s. Without draft 36.2. (The X report of 43.6 t/s on this GPU used a different context/tuning setup.) |
+
+**Comparison with Qwen3.8-27B on the same box** (preset desc: stable ceiling 88K at 33.4-34.7 t/s;
+96K leaves 39-193 MB and 4/10 runs fall into -22%; 128K 32.1 t/s per the 96K dense study):
+Muse holds **36.1 t/s at 128K with 399 MB free** and 36.2 at 64K with 650 MB free, so it wins on
+speed at large context and headroom; at 88-96K it is parity (36.1 vs 33.4-35.9). QA/needle parity
+(26/26, 3/3). Both are dense Apache-2.0 models and both are vision-language (Qwen3.8-27B has a
+native vision encoder too; our Qwen preset does not ship its mmproj). Quality on agentic coding is
+the open question: `Docs/New` has a 19-task bug-hunter eval on a 3090 where Muse 1.5 Q4 + DFlash
+scores **18/19 (94.7%)** vs Qwen3.8-27B Q4 15/19 (78.9%) and ~221 vs 64 t/s, and a Q4_K_XL thread
+praising it over Qwen4 while another user in the same thread reports poor results - mixed, and
+not our own harness. Next: if a preset is wanted, add `Muse Glimmer 1.5 (Q4)` with the launch
+above, then run QA + needle + an agentic A/B against Qwen3.8-27B at 128K before choosing a daily
+driver.
+
+**Docs/New highlights:** the two best threads are `reddit_com__muse_glimmer_15_30b_q4kxl_thoughts`
+(Q4_K_XL on a 24 GB card, 262K + DFlash + mmproj offloaded at ~20 GB VRAM; OP prefers it to Qwen4
+on a 6-month web project but loses 25-45% t/s; replies: use f16 KV, no mmap/lazy, reasoning effort
+in the harness, INT4 KV needs PR #35154, ngram draft is free) and
+`reddit_com__xmas_drops_inkling2mini_qwen435b_nemochonknano_mus` (bug-hunter table above; 4070 Ti
+Super X post; 2x3090 update to b13531 gave ~100 t/s, 70% fewer tokens than Qwen). The
+`chonk_nano_vs_glimmer_15_vs_qwen4_35b` thread (5090+4090) has Chonk Nano most reliable on a
+multi-hour Blender harness (2.5 h vs Muse 4 h 15, Qwen4 1.5 h with broken output), and a 5070 Ti
+16 GB user running Mistral 5 Nano MXFP4 (59.2 GB) on Basalt 0.10 at 256K+vision (80-90 t/s,
+patched vision encoder) - but Basalt is Blackwell-only. The Qwen3.8-27B thread is a 5060 Ti 16 GB
+Q3_K_XL setup at 73K with q4_1 KV and MTP; the Gemma 4 LiteRT blog is about a 1.6x/1.4x
+TensorRT-RTX backend on a 5080 at 64K (separate format, not evaluated).
+
+**Control on the same build, 2026-12-20 (retracts the speed win above).** The earlier Qwen numbers (35.9 t/s @96K, 32.1 @128K) were ik_llama IQ4_KT measurements, not this build. Same harness, cold ~1.9-2K prompt, 6x256 temp 0, effort low, q4_0/q4_0 KV, 64K:
+| Model | Build | Batch | Decode t/s | Prefill t/s (tokens) | free / shared MB |
+|---|---|---|---:|---:|---:|
+| Qwen3.8-27B IQ4_XS-pure | b13531 | -b 1024 -ub 256 | **37.39** | 1157.7 (1873) | 702 / 242 |
+| Qwen3.8-27B IQ4_XS-pure | b13171 | -b 1024 -ub 256 | 36.88 | 1304.6 (1873) | 683 / 247 |
+| Muse 1.5 Q4 | b13531 | -b 1024 -ub 256 | 34.51 | **1451.8** (1973) | 638 / 997 |
+| Muse 1.5 Q4 | b13531 | -b 2048 -ub 512 | 36.24 | 1825.1 (4370) | 650 / 974 |
+The b13171 -> b13531 delta for Qwen is +1.4% decode (noise) and -11% prefill; the new build is not why Muse looked fast. At matched settings Qwen is ~8% faster in decode; even against Muse's best batch Qwen is ~3% faster. Muse's demonstrated runtime wins are cold ~2K prefill (~+25%, 1452 vs 1158) and flat 36.15/36.14 t/s at 96K/128K, but those long-context runs have only 476/399 MB free - below our 600 MB clean-comparison rule, so they are capability evidence, not a clean win (Qwen upstream at 96K is known to leave 39-193 MB and swing; 128K does not fit upstream). Do not use the earlier 'Muse is faster at 64K/128K' claim; quality/agentic A/B is still open.
+
+## 25. Muse Glimmer 1.5 preset tuning and adoption (2026-12-20)
+
+**Preset added to `launcher_presets.json`: `Muse Glimmer 1.5 30B (Q4)`**, host 127.0.0.1, port 8080
+(dense port, same as the other dense presets), engine llama.cpp b13531. Params:
+`-c 65536 -np 1 -ngl 99 -fa on -t 5 -tb 6 -b 1024 -ub 256 -ctk q8_0 -ctv q4_0 -ot
+"^token_embd\.weight=CPU" --jinja --spec-type ngram-mod --reasoning-effort low --temp 1.0 --min-p 0.01
+--top-p 0.95 --top-k 64 --repeat-penalty 1.0 --presence-penalty 0.0 --no-mmproj-offload`.
+Model: `G:\Ai\Models\Muse-Glimmer-1.5\Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` (14.61 GiB, Q4_K_S).
+Sidecars in the same folder for later: `dflash-...INT4-Q4_K.gguf` (not usable at 64K on 16 GB) and
+`mmproj-...INT4.gguf` (vision, path has to be added at launch; presets never store paths).
+
+**Parameter sweep (RTX 4070 Ti SUPER 16 GB, 64K unless stated, q4_0/q4_0 KV in the grid, cold prefill,
+6x256 decode median, temp 0, effort low):**
+
+| Config | Decode t/s | Prefill t/s @tokens | free / shared MB |
+|---|---:|---:|---:|
+| Stage 1: `-b/-ub` 8 pairs at 64K, 2K prompt | 34.24-35.03 (flat) | 1513-1655; ub256=1513-1541, ub512=1604-1655, ub1024=1617-1638 | ub1024 drops to 297-425; b2048/u512 662, b1024/u256 666 |
+| A `b1024/u256` two interleaved rounds, 4.18K prompt | 34.69 / 35.00 | 1656 / 1665 | 717 / 684 (shared ~1000) |
+| B `b2048/u512` | 34.76 / 34.95 | 1778 / 1748 | 571 / 568 |
+| C `b2048/u256` | 34.88 / 34.77 | 1644 / 1659 | 706 / 683 |
+| D `b4096/u512` | 34.48 / 34.51 | 1731 / 1726 | 611 / 575 |
+| A at 96K | 36.06-36.29 | 1701-1710 | 640-661 |
+| A at 128K | 36.02-36.14 | 1681-1706 | 363-496 |
+| B at 96K / 128K | 36.32 / 35.76-36.16 | 1753-1810 / 1740-1801 | 554 / 310-313 |
+
+Batch size is speed-neutral within noise; bigger `-ub` buys ~6% prefill at the cost of VRAM headroom.
+`-b 1024 -ub 256` is the safe optimum (A/C equivalent; A chosen, matches our dense qwen35 rule).
+96K is borderline (free ~600 depending on desktop baseline), 128K is tight (<500); the preset ships
+64K for >=600 MB headroom; the Context picker can move it up knowingly.
+
+**Load mode:** dropping `-lm none` (default mmap/auto load) is the same decode speed, loads 1-2 s
+slower, and cuts shared memory from ~1000 MB to ~260-290 MB: 64K, b1024/u256, default load, no ngram
+= 36.17 / 35.97 / 36.05 / 36.11 / 35.84 / 35.85 (six runs; free 722-764). Preset uses default load.
+
+**ngram-mod:** two interleaved rounds at 64K (default load, q4_0/q4_0): control 35.70 / 36.14 (prefill
+1683), `--spec-type ngram-mod` 37.99 / 37.78 (prefill 1618 / 1580; samples climb from ~35.5 to 43
+in later prompts). Exact speculative verification, data-dependent gain; included.
+
+**KV determinism discovery (temp 0, QA DET_PROMPT twice/three times):**
+- q4_0 K + q4_0 V: first repeat differs (runs 1 vs 2 differ, 2 vs 3 match) at low effort too, regardless
+  of `-lm none`, min_p/repeat flags or ngram -> the `q4_0` **K** cache is the culprit. More free VRAM
+  (~715 MB at 64K, default load) but fails the determinism gate.
+- q8_0 K + q8_0 V: deterministic 3/3; 64K free ~485-500 MB (tight).
+- **q8_0 K + q4_0 V: deterministic 4/4 at low (free 611-634 MB) -> chosen.** llama.cpp warns there is
+  no FA vector kernel for q8_0-q4_0 and converts to f16; speed is still fine (~36-40 t/s). q8_0/q8_0
+  with ngram once showed 51 t/s median (36-104 spread); not chosen because of <600 MB free.
+
+**Reasoning effort and gates (final KV/ngram config, 64K):**
+- `low`: QA **26/26** (math 10/10, code 6/6, mcq 10/10), deterministic `identical`, 0 loops; needle 3/3
+  at 64K (11.5K prompt, 9.1 s, 1263 t/s prefill); tool call `get_weather("Paris")` works. **PASS.**
+  QA at the earlier default xhigh run: 15/26, nondeterministic; `medium`: 17/26, nondeterministic;
+  `high` determinism probe failed (three different truncated 120-token outputs). This is the
+  harness's 120-500 token budgets meeting long reasoning, but also means default xhigh is not usable
+  for small-budget requests -> preset carries `--reasoning-effort low`. Per-request override via
+  `chat_template_kwargs` is possible, but higher levels did not pass our gates; test your workload.
+- Final config speed (one run, 64K, default load, q8_0/q4_0, ngram-mod, low): 40.48 t/s median
+  (samples 35.82 / 37.01 / 42.18 / 44.42 / 45.33 / 38.79), prefill 1690.4 t/s at 4180 tokens, free 611,
+  shared 275. Baseline without ngram on this KV (earlier, b2048/u512, -lm none) 35.62 t/s.
+
+**Still rejected:** f16 KV at 64K (spills: 10.6 t/s decode); DFlash-2 at 64K (even CPU draft:
+free 107-242 MB, shared 2.8 GB, 5 t/s); q4_0/q4_0 KV (nondeterministic); medium/high/xhigh as
+preset default. **Open:** agentic coding A/B against Qwen3.8-27B on our harness; vision works (OCR
+`HELLO42`) but mmproj stays on CPU (~90 s per image) because VRAM has no room for it.
+
+**Repo checks after the change:** `py_compile launcher.py` OK; `test_preset_desc.py` OK (20 presets,
+tooltips wired); `test_library_e2e.py` ALL OK; `test_no_live_writes.py` OK (14 scripts, 0 live files
+changed). `git diff --stat launcher_presets.json`: 1 file, 6 insertions. Not committed.
