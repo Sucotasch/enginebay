@@ -2,11 +2,12 @@
 
 ## What this is
 
-Windows-only launcher (`launcher.py`, PyQt6) wrapping **four** engines — three `llama-server`
-forks and **seppia** (its own `serve <model> --port N` shape) — behind one OpenAI-compatible API
+Windows-only launcher (`launcher.py`, PyQt6) wrapping **five** engines — four `llama-server`
+forks (including the experimental, manually installed **ESE**) and **seppia** (its own `serve <model> --port N` shape) — behind one OpenAI-compatible API
 (port 8080 / 8888) for the Hermes CLI and DeepSeek Harness GUI. Target box: RTX 4070 Ti SUPER
-16 GB, i7-5820K, CUDA 13.1. Reference speed: Qwen3.8-27B IQ4_KT/KS, 96K pure, **35.9 t/s**
-(ik_llama); Qwen4-35B-A3B Q4_K_M at 256K, **68.1 t/s** (seppia, measured 2026-12-13).
+16 GB, i7-5820K, CUDA 13.1. Reference speed: Qwen3.8-27B IQ4_KT/KS trellis, 96K pure, **39.3-39.7 t/s**
+(ESE v2.7.0 primary, measured 2026-12-20; ik_llama 15dddc6 fallback: 35.9 t/s @96K, 34.74 @64K);
+Qwen4-35B-A3B Q4_K_M at 256K, **68.1 t/s** (seppia, measured 2026-12-13).
 
 ## Architecture (read before editing)
 
@@ -20,8 +21,20 @@ forks and **seppia** (its own `serve <model> --port N` shape) — behind one Ope
   `python scripts/engine_diag.py check <exe>` (PE import walk → missing-DLL report),
   `vram` (PDH+DXGI free VRAM + per-process holders), `gguf <file>` (arch/ctx/blocks/MoE
   from a bounded header read). `setup_job_tree()` lives here and is dependency-free (ctypes).
-- **`ENGINES` dict (launcher.py:269)** is the multi-engine extension point: `label`, `repo`,
-  `api`, `versions_dir`, `classify()`, `default_params`, optional `incompatible_params`.
+- **`ENGINES` dict (launcher.py:660)** is the multi-engine extension point: `label`, `repo`,
+  `api`, `versions_dir`, `classify()`, `default_params`, optional `incompatible_params`,
+  `manual_build`/`manual_install` + `install_hint`. ESE (`ese.cpp`) is manual-install only:
+  releases are NSIS/MSI installers, not per-engine zips; its `llama-server.exe` + bundled CUDA 12
+  DLLs live in `ese.cpp/versions/<version>/` (installed here: `v2.7.0-cuda`). Windows NVIDIA and
+  Ada/sm_89 are outside the author's verified scope; treat ESE as experimental (REVIEW §26/§28).
+  **On our Windows box ESE is dense-only:** Qwen4-35B-A3B Q4_K_M fails at load with "expert file
+  identity currently requires Linux" (with `--auto-vram -cmoe` and with `--n-cpu-moe 18`), and
+  Gemma-4-26B-A4B loads its expert cache but dies on the first request with "sampling error: invalid
+  vector subscript". MoE stays on seppia/beellama. See REVIEW §28 before retrying. Dense presets:
+  `Qwen3.8-27B (ESE trellis)` (64K, 39.70 t/s, free 958-971 MB) and `(ESE trellis 96K)` (39.33 t/s
+  median, free 439 MB, QA 23/26 + needle 3/3) are primary; `Qwen3.8-27B (ik_llama pure)` is
+  fallback/reference; the old `(ik_llama MTP)` preset was removed (trellis+draft only measured up to
+  48K, below our 64K floor).
 - **Presets never store model paths** — `launcher_presets.json` carries `params/host/port`
   only (user rule). Every preset must carry a non-empty `desc` (which model, which engine,
   when to use) — enforced by `scripts/test_preset_desc.py`; `_save_preset` preserves it.
@@ -150,9 +163,11 @@ expert layer wide.
   memory, and the SAME binary swings 25.85-33.43 t/s (39.83 vs 29.02 ms/token, identical
   graphs) - so every 96K comparison of this model is worthless, including the earlier
   "beellama 2x upstream" and the "v0.5.0 is 11% slower" claims, both withdrawn.
-  **Rule: never compare builds with less than ~600 MB free after load.** For dense 27B on
-  this card that means 64K for comparisons; at 96K only the ik_llama IQ4_KT path is a valid
-  reference (35.9 t/s), because that file/KV combination actually fits.
+    **Rule: never compare builds with less than ~600 MB free after load.** For dense 27B on
+    this card that means 64K for comparisons; at 96K only the ik_llama IQ4_KT path is a valid
+    reference (35.9 t/s), because that file/KV combination actually fits. **Update 2026-12-20:**
+    ESE v2.7.0 on the same trellis file measured 39.33-39.67 t/s @96K with 421-439 MB free
+    (QA 23/26, needle 3/3, deterministic); still tight, see REVIEW §29.
   **Engine support (checked 2026-11-13):** beellama **v0.4.9+ / v0.5.0 also carry
   `--moe-cache-mib`** (it merged upstream master `d327bf1f0` on 2026-10-25), so the old
   "beellama rejects the flag" note is dead. `--moe-cache-cpu-share` is upstream-only
@@ -162,7 +177,9 @@ expert layer wide.
   `--moe-cache-mib` and the cpu-share: 6 runs, fits upload/CPU speeds, replays routing) —
   use it before hand-tuning a cache size again.
 - ik_llama is for its **dense IQ4_KT/KS niche** (trellis quants, ggml types 144/145, unreadable
-  by the other engines) — not for MoE.
+  by the other engines) — not for MoE. **As of 2026-12-20 ESE covers this niche faster** (same
+  trellis file, QA identical) and is primary; ik_llama 15dddc6 stays installed as the known-good
+  fallback. ESE's MoE path does not work on our Windows box (REVIEW §28).
 
 ## Built-in router (relevant to any auto-swap feature)
 

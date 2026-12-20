@@ -7,6 +7,7 @@ cannot silently change how the others start.
 Run: python scripts/test_engine_argv.py
 """
 import os
+import json
 import shlex
 import sys
 from pathlib import Path
@@ -49,9 +50,10 @@ launcher.default_engine_argv("s", "m.gguf", "--temp 1.0", "h", "1")
 launcher.resolve_param_paths = _real
 check("params go through resolve_param_paths", _called.get("s") == "--temp 1.0", _called)
 
-# registry: the llama.cpp family plus seppia (GGUF-native, its own argv shape)
-check("the registered engines are llama.cpp, beellama.cpp, ik_llama.cpp and seppia",
-      sorted(launcher.ENGINES) == ["beellama.cpp", "ik_llama.cpp", "llama.cpp", "seppia"],
+# registry: the llama.cpp family plus seppia (GGUF-native, its own argv shape) and the
+# experimental ESE fork (llama-server.exe shape, manual installer)
+check("the registered engines are llama.cpp, beellama.cpp, ik_llama.cpp, seppia and ese.cpp",
+      sorted(launcher.ENGINES) == ["beellama.cpp", "ese.cpp", "ik_llama.cpp", "llama.cpp", "seppia"],
       sorted(launcher.ENGINES))
 # build_argv is a supported hook (seppia needs `serve <model> --port N`); the Strata-era
 # hooks (env / prepare_argv / entry_rel) are gone and must stay gone.
@@ -84,6 +86,35 @@ check("seppia asset classifier accepts cu134 and cu128 only",
 check("seppia declares the architectures it implements",
       launcher.ENGINES["seppia"].get("supported_arch") == ("qwen4exp", "inkling2_loop"),
       launcher.ENGINES["seppia"].get("supported_arch"))
+
+# ESE (experimental): native llama-server.exe shape, manual installer, no auto-update.
+_ese_eng = launcher.ENGINES["ese.cpp"]
+check("ese.cpp is manual-install only with a hint and no fake classifier",
+      _ese_eng.get("manual_install") is True and _ese_eng.get("classify") is None
+      and bool(_ese_eng.get("install_hint")) and not _ese_eng.get("manual_build"),
+      {k: _ese_eng.get(k) for k in ("manual_install", "classify", "manual_build")})
+check("ese.cpp keeps the llama-server.exe default name",
+      _ese_eng.get("exe_name", "llama-server.exe") == "llama-server.exe")
+check("ese.cpp rejects flags its binary does not know (--no-webui and other engines' params)",
+      {"--no-webui", "kvarn", "--spec-draft-n-max"} <= set(_ese_eng.get("incompatible_params", ())),
+      _ese_eng.get("incompatible_params"))
+check("ese.cpp default params contain no unsupported flag",
+      not any(tok in _ese_eng["default_params"] for tok in _ese_eng["incompatible_params"]),
+      _ese_eng["default_params"])
+check("ese.cpp default params use long, gate-tested flags",
+      all(f in _ese_eng["default_params"] for f in ("-c 65536", "-np 1", "-ngl 99", "-fa on", "-b 1024", "-ub 256",
+                                                     "--cache-type-k q4_0", "--cache-type-v q4_0", "--jinja")),
+      _ese_eng["default_params"])
+_ese_v = launcher.default_engine_argv(r"C:\ese\v2.7.1-cuda\llama-server.exe", r"G:\m\x.gguf",
+                                      "--temperature 1.0", "127.0.0.1", "8080")
+check("ese.cpp uses the standard llama-server argv shape (no custom hook needed)",
+      _ese_v == [r"C:\ese\v2.7.1-cuda\llama-server.exe", "-m", r"G:\m\x.gguf", "--host", "127.0.0.1",
+                 "--port", "8080", "--alias", "Local Model", "--temperature", "1.0"], _ese_v)
+check("ese.cpp presets carry the low reasoning-effort server default and no --no-webui",
+      all("--chat-template-kwargs" in (p.get("params") or "") and "--no-webui" not in (p.get("params") or "")
+          for n, p in json.loads((REPO / "launcher_presets.json").read_text(encoding="utf-8")).items()
+          if "(ESE" in n),
+      [n for n, p in json.loads((REPO / "launcher_presets.json").read_text(encoding="utf-8")).items() if "(ESE" in n])
 _q4 = Path(r"G:\Ai\lmstudio-community\Qwen4-35B-A3B-GGUF\Qwen4-35B-A3B-Q4_K_M.gguf")
 _q35 = Path(r"G:\Ai\Models\qwen3.8-27b-IQ4_XS\qwen3.8-27b-IQ4_XS-pure.gguf")
 if _q4.is_file() and _q35.is_file():

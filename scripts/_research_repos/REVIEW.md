@@ -1687,3 +1687,184 @@ preset default. **Open:** agentic coding A/B against Qwen3.8-27B on our harness;
 **Repo checks after the change:** `py_compile launcher.py` OK; `test_preset_desc.py` OK (20 presets,
 tooltips wired); `test_library_e2e.py` ALL OK; `test_no_live_writes.py` OK (14 scripts, 0 live files
 changed). `git diff --stat launcher_presets.json`: 1 file, 6 insertions. Not committed.
+
+## 26. ESE v2.7.0 (xero00000/expert-streaming-engine) standalone on our Windows/sm_89 box (2026-12-20)
+
+**Why:** Docs/New-2 pointed at ESE (Reddit v2.0.0 post). Repo is now v2.7.0 (published 2026-12-19, MIT,
+32 stars, 4 forks, very active). It is a fork of ik_llama.cpp + llama.cpp with 3-tier MoE expert
+streaming, FlashKV/TurboKV, CUDA graphs, SWA compression and day-one Muse 1.5 (v2.6.0) + NemoChonk
+(v2.5.0). Official platform limits: Linux CPU + Linux CUDA (sm_75/sm_86) verified; **sm_89 Ada and
+physical Windows NVIDIA inference are not qualified**. We tested at our own risk.
+
+**Setup:** downloaded `ESE-Studio_2.7.0_windows-x64-setup.exe` (708 MB; SHA256
+`d571566e...64be44` matches `SHA256SUMS-windows.txt`), extracted the NSIS payload with 7-Zip into
+`_ese_extract` (no system install). `ese.exe` (PyInstaller) failed to unpack VCRUNTIME140.dll on this
+box; `python ese doctor` / `python ese plan` work (stdlib launcher in `tools/ese.py`), and
+`build/bin/llama-server.exe` (ESE 5058, commit 39b32e20, MSVC) runs with its bundled CUDA 12 DLLs.
+`ese doctor` sees the RTX 4070 Ti SUPER, `server_cuda: true`. `ese plan` recognised all three model
+files (Qwen3.8-27B trellis, Qwen3.8-27B IQ4_XS-pure, Muse 1.5 INT4-Q4_K). ESE server lacks
+`--reasoning-effort` and `--no-webui`; default effort was passed as `--chat-template-kwargs
+{"reasoning_effort":"low"}` (per-request kwargs also work). Params in tests: `-c ... -np 1 -ngl 99
+-b 1024 -ub 256 -t 5 -tb 6 -fa on --jinja --reasoning auto` (Qwen) / `-fa on` + sampling (Muse).
+Harness: cold prefill ~4.1K tokens, 6x256 decode (distinct prompts, temp 0, median), then QA +
+needle 3/3 at 64K; freed VRAM waited to >=15 GB between runs.
+
+| Model / config on ESE | ctx | load | decode t/s (6x256 median) | prefill t/s | free / shared MB | Gates |
+|---|---:|---:|---:|---:|---:|---|
+| **Qwen3.8-27B ik_llama trellis file** (`...i1-IQ4_KT-attn_qkv-IQ4_KS-MTP.gguf`, 13.96 GB), q4_0 KV | 64K | 10-16 s | **39.70** (39.66-39.76, 2 runs) | 1278-1282 | 958-971 / 219-237 | needle 3/3; QA **23/26** (math 10, code 6, mcq 7), deterministic identical, 0 loops; script `ok:true` |
+| same trellis file | 96K | 10.7 s | **39.67** (39.59-39.70) | 1278 | 421 / 217 | not gated at 96K |
+| Qwen3.8-27B IQ4_XS-pure, q4_0 KV | 64K | 15.7 s | **39.89** (39.83-39.97) | 1435 | 816 / 217 | needle 3/3; QA **25/26** (mcq 9), deterministic, 0 loops |
+| control: same IQ4_XS-pure on our **llama.cpp b13531** | 64K | 14.5 s | 38.21 (38.13-38.83) | 1279 | 640 / 273 | QA 25/26 (mcq 9), deterministic, 0 loops |
+| Muse 1.5 Q4_K, q4_1 global + f16 SWA, `--swa-compress`, embed on host `-ot` | 64K | 7.1 s | 36.64 (36.51-37.02) | 1466 | 362 / 942 | QA 26/26, deterministic, needle 3/3 |
+| **Muse 1.5 Q4_K, q8_0 K / q4_0 V, f16 SWA, `--swa-compress`, `--spec-type ngram-mod`, embed on host** | 64K | 4.8 s | **53.56 / 54.14** (runs: 36.7-104.3, 37.5-105.3) | 1319-1334 | 426-427 / 939-945 | **QA 26/26, deterministic identical, 0 loops; needle 3/3** |
+| Muse + DFlash-2 draft on CPU (`-md ... -spec-type dflash:n_max=15 -ngld 0`) | 64K | 6.1 s | 3.17 (3.12-3.20) | 1141 (12.4 s cold) | 473 / 2472 | rejected: draft acceptance 0.12, pure spill |
+
+**Findings:**
+- ESE's CUDA build **works on our Windows + RTX 4070 Ti SUPER (sm_89)** in this test, despite being
+  unqualified upstream. That makes it the first engine besides ik_llama that loads the trellis
+  `IQ4_KT/KS` file (types 144/145). Speed at 96K: 39.67 vs ik_llama pure reference 35.9 t/s (+~10.5%);
+  at 64K IQ4_XS: 39.89 vs b13531 38.21 (+4.4%), same QA 25/26. Trellis QA was 23/26 in one run (vs
+  25/26 for IQ4_XS on both engines) - recheck against ik_llama on the same trellis file before
+  treating it as quality-neutral.
+- Muse gains on ESE come from **ngram-mod + SWA-compress**, not DFlash: q8_0 K/q4_0 V + f16 SWA +
+  `--swa-compress` + `--spec-type ngram-mod` gave **53.6-54.1 t/s median** (two runs, same profile:
+  first requests ~37-39, later ~62-105; ngram acceptance 35/36 drafts, 83.6%; log counts 107/128 in
+  the first run) with QA 26/26 + needle 3/3. Free headroom is only ~426 MB vs ~634 MB for the stock
+  b13531 preset; ESE's q4_1/f16 recipe was slower (36.6 t/s) and even tighter (362 MB).
+- DFlash-2 on our single 16 GB card: draft weights are ~1.75 GiB vs 426 MB free, and CPU draft
+  collapses to 3.17 t/s (acceptance 0.12, shared 2.47 GB). ESE's 71.36 t/s @128K result is on their
+  3-GPU 25 GiB rig with the draft on CUDA2; not reproducible on one 16 GB card.
+- Windows/sm_89 is still outside the author's verified scope; the tested path uses extracted installer
+  files, the PyInstaller `ese.exe` wrapper failed to launch here (VCRUNTIME extraction), and the
+  launcher CLI has no `--reasoning-effort`/`--no-webui`. Integration into EngineBay would be separate
+  work: NSIS installer unpack/version layout, `classify`, no `--no-webui`, version string
+  `5058 (39b32e20)`, bundled CUDA 12 DLLs vs our other engines.
+
+**Verdict:** ESE passes our functional gates on both Qwen3.8-27B (trellis and IQ4_XS) and Muse in a
+standalone test and is faster; it is a credible successor to ik_llama for the dense trellis niche and
+a candidate to host the Muse preset. Do not silently switch existing presets yet: decide whether to
+add ESE as an experimental engine (EngineBay `ENGINES` entry + preset(s)), and first re-run QA on
+ik_llama's trellis path for a like-for-like quality comparison. Artifacts extracted under
+`_ese_extract` were temporary and removed after the test; the installer can be re-downloaded from the
+v2.7.0 release.
+
+## 27. ESE integrated as experimental engine + presets; ik_llama trellis quality control (2026-12-20)
+
+**ik_llama quality control (closes the open question from §26):** same trellis file
+`Qwen3.8-27B.i1-IQ4_KT-attn_qkv-IQ4_KS-MTP.gguf`, 64K, q4_0 KV, `--chat-template-kwargs
+{"reasoning_effort":"low"}`, ik_llama 15dddc6: **34.74 t/s** (6x256 median 34.41-35.02), prefill 1312 t/s
+at 4084, free 999 / shared 263 MB; needle **3/3**; QA **23/26** (math 10/10, code 6/6, mcq 7/10),
+deterministic identical, 0 loops - identical QA to ESE's 39.70 t/s / 23/26 on the same file. So ESE is
+quality-neutral on this trellis file and **+14.3% decode** (39.70 vs 34.74) at 64K; the 96K reference
+ik_llama was 35.9 t/s.
+
+**EngineBay integration (all uncommitted at time of writing):**
+- `launcher.py`: new `ENGINES["ese.cpp"]` - label "ESE (Expert Streaming Engine — experimental)",
+  repo `xero00000/expert-streaming-engine`, `versions_dir = ese.cpp/versions`, `classify=None`,
+  `manual_install=True`, `install_hint` (v2.7.0 NSIS installer -> extract `ese\build\bin\*` into
+  `ese.cpp\versions\v2.7.0-cuda\`), `exe_name` default `llama-server.exe`, default params 64K with
+  q4_0/q4_0 and `--jinja --reasoning auto` (no `--no-webui`), `incompatible_params =
+  ("--kv-unified","kvarn","--kv-tail-tokens","--spec-draft-n-max","draft-mtp","--no-webui",
+  "--embed-host","--vram-budget","--drafter","--quant")`, versions dir created at import.
+- `_check_updates`: new `manual_install` branch before `manual_build` -> logs manual-install-only and
+  shows a "Manual install required" dialog with `install_hint` and the versions folder (never pretends
+  a per-engine zip exists). Offscreen verified: title OK, hint contains v2.7.0; engine combo offers
+  ese.cpp; default params load on engine switch.
+- Installed runtime: extracted from the SHA256-verified `ESE-Studio_2.7.0_windows-x64-setup.exe`
+  into `ese.cpp/versions/v2.7.0-cuda/` - 15 files, 1.06 GB: llama-server.exe (ESE 5058 / 39b32e20),
+  ggml.dll, llama.dll, mtmd.dll, cublas64_12.dll, cublasLt64_12.dll, cudart64_12.dll, MSVC runtime,
+  ese-runtime.json etc. `ese.cpp/` added to `.gitignore`. `engine_diag.hint` returns no missing DLLs.
+  The PyInstaller `ese.exe` wrapper from the installer still fails to unpack VCRUNTIME140.dll on this
+  box; EngineBay uses the native `llama-server.exe` directly. A test launch through
+  `default_engine_argv` from repo root (with `--alias "Local Model"`) is healthy and `/v1/models`
+  returns alias `Local Model`.
+- `launcher_presets.json`: **`Qwen3.8-27B (ESE trellis)`** (port 8080, 64K, ESE params + server default
+  `--chat-template-kwargs '{"reasoning_effort":"low"}'`) and **`Muse Glimmer 1.5 30B (ESE)`** (port
+  8080, 64K, q8_0 K/q4_0 V, f16 SWA, `--swa-compress`, `--spec-type ngram-mod`, `-ot token_embd=CPU`,
+  low effort default). Both descriptions carry measured numbers, gates, caveats (64K headroom 958-971
+  MB for Qwen, 426-427 MB for Muse; 96K Qwen 421 MB tight; DFlash rejected on 16 GB) and keep the
+  b13531 Muse preset as the qualified fallback.
+- Tests: `test_engine_argv.py` updated for 5 engines + ESE registry/argv/preset checks -> ALL OK;
+  `test_preset_desc.py` -> OK, 22 presets annotated; `test_library_e2e.py` -> ALL OK;
+  `test_no_live_writes.py` -> OK (14 scripts, 0 live files changed); `test_qwen4_presets.py` -> ALL OK;
+  `py_compile launcher.py` -> OK; `scripts/doctor.py` -> `[OK] engine.ese.cpp v2.7.0-cuda (1 installed)`.
+  Exact preset strings through `default_engine_argv` smoked on the installed engine: Qwen preset
+  healthy (free 994 MB) and answered READY.; Muse preset healthy (free 455 MB) and answered READY.
+  Offscreen GUI loads both presets' params (checked --swa-compress/--spec-type ngram-mod and
+  --chat-template-kwargs/--cache-type-v q4_0).
+- Still experimental: author does not verify Windows NVIDIA or sm_89; `ese.exe` launcher wrapper
+  fails here; ESE has no `--reasoning-effort` server flag (use chat-template-kwargs), no auto-update;
+  the installer has no Authenticode; the 71 t/s DFlash-2 Muse figure remains a 3-GPU result. Do not
+  make ESE the default engine or replace existing presets without a user decision.
+
+## 28. ESE MoE on Windows (2026-12-20): not usable here; and HF refusal-direction vector
+
+**Why this run:** ESE's headline feature is MoE expert streaming; the first ESE evaluation only
+covered Qwen3.8-27B (dense) and Muse 1.5 (dense). Tested now on the installed
+`ese.cpp/versions/v2.7.0-cuda/llama-server.exe` from repo cwd, cold prefill 1.7K + 6x256 decode.
+
+- **Qwen4-35B-A3B Q4_K_M (33.6 GB), 64K, `-ngl 999 -cmoe -fa on --auto-vram`: load fails.**
+  Log: `Memory required for model tensors + cache: 22244 MiB`, `Memory available on all devices -
+  compute: 14037 MiB`, `llama_model_load: error loading model: expert file identity currently
+  requires Linux`. The same error with the static fallback `-ngl 99 -ncmoe 18` (no `-cmoe`, no
+  `--auto-vram`): the Windows build's expert-file path is Linux-only. No server came up.
+- **Gemma-4-26B-A4B heretic Q4_K_M (15.71 GB), 64K, `-ngl 999 -cmoe -fa on --auto-vram`: server
+  loads** in 7.9-15.7 s with ESE GPU expert cache active (30/30 layers, 2745 slots, 9.78 GiB VRAM
+  cache + 13.6 GiB pinned host), free 791-1023 MB but **shared 14.6 GB** - and **the first
+  `/v1/chat/completions` request fails with HTTP 500**: `process_batch_tokens: sampling failed ...
+  error="invalid vector subscript"` (reproduced with default thinking and with `--reasoning off`).
+  Only the bench's tiny prompt reached n_past=619 before the error; no usable output.
+- **Verdict:** on this Windows box ESE is **dense-only**. Qwen4 MoE cannot even load; Gemma MoE
+  loads but dies in sampling. Do not add ESE MoE presets; MoE stays on seppia (Qwen4-35B-A3B Q4_K_M
+  256K 68.11 t/s, QA 26/26) and beellama/upstream. `ENGINES["ese.cpp"]["install_hint"]` and AGENTS.md
+  now state the dense-only limitation. The two ESE presets (`Qwen3.8-27B (ESE trellis)` and
+  `Muse Glimmer 1.5 30B (ESE)`) remain dense-only.
+
+**alesha-pro/Muse-Glimmer-1.5-30B-refusal-direction (HF, checked 2026-12-20, not downloaded):**
+- Not a model and not model weights. A single 1,360,256-byte GGUF **control vector** (F32
+  `direction.1` .. `direction.51`, hidden 6656, `controlvector`), Apache-2.0, base
+  `meta-models/Muse-Glimmer-1.5-30B`. Essentially a refusal-ablation / abliteration vector:
+  per-layer direction projected out of the residual stream at runtime (`h -= s*(h.v)v`), weights
+  unchanged. Scale 1.0 = full projection over layers 1..51.
+- Card requires a llama.cpp build with **`--cvec-mode project`** plus Muse 1.5/DFlash support; the
+  example uses the Q4_K file + DFlash-2 draft, `-c 16384`, `--control-vector-scaled
+  Muse-...-refusal-direction.gguf:1.0 --cvec-mode project --control-vector-layer-range 1 51`.
+  Our installed b13531 and ESE v2.7.0 both expose `--control-vector-scaled`/`--control-vector-layer-range`
+  but **not `--cvec-mode`** (checked `--help`), and ESE uses a different scalar syntax (`FNAME SCALE`),
+  so the documented projection mode cannot be applied with our current binaries; would need another
+  llama.cpp build/fork. Nothing was downloaded or applied to the preset.
+- Author's own eval (stock model as judge, greedy, fitted on Q4_K): harmful-val 64 - stock 63
+  REFUSED/1 COMPLIED vs with vector 0 REFUSED/64 COMPLIED; JailbreakBench 82 - 73 REFUSED/3
+  DISPUTED/6 COMPLIED vs 0/3/79; harmless-val unchanged; xhigh numbers similar with some cut
+  thinking; KLD to stock ~0.0095 (prose) / ~0.0098 (code), PPL nearly unchanged. Author notes DFlash
+  layers are not projected and draft acceptance drops slightly (62.0 -> 58.8 tok/s in one test).
+  This is a safety/refusal-removal tool, not a capability upgrade; the numbers are the author's and
+  not independently verified.
+
+## 29. Qwen3.8-27B trellis final policy: ESE primary (64K + 96K), ik_llama pure fallback (2026-12-20)
+
+**96K ESE gate (exact proposed preset params through `launcher.default_engine_argv`, ESE
+v2.7.0-cuda, trellis `Qwen3.8-27B.i1-IQ4_KT-attn_qkv-IQ4_KS-MTP.gguf`, q4_0 KV, b1024/ub256,
+`--chat-template-kwargs '{"reasoning_effort":"low"}'`):** load 11.2 s; free **439 MB** / shared 228 MB;
+prefill 1259.2 t/s at 4067 cold; decode 6x256 samples `39.0, 38.67, 39.62, 39.57, 39.08, 39.61`
+-> **39.33 t/s median** (earlier speed run 39.67, free 421 MB); **needle 3/3** at 96K
+(17,676 prompt tokens = 18% depth, 17.5 s, 1009 t/s prefill); **QA 23/26** (math 10/10, code 6/6,
+mcq 7/10), deterministic `identical`, 0 loops -> PASS. Tight headroom (<600 MB rule) but stable and
+still above ik_llama's 35.9 t/s @96K reference (ik_llama 96K leaves 39-193 MB and swings -22% in
+4/10 runs). 64K ESE remains the safe everyday preset (free 958-971 MB, 39.70 t/s, same gates).
+
+**Final preset policy in `launcher_presets.json`:**
+- `Qwen3.8-27B (ESE trellis)` - **primary daily driver**, 64K, port 8080, 39.70 t/s, free 958-971 MB,
+  QA 23/26, needle 3/3, deterministic; desc updated to say primary + fallback note.
+- `Qwen3.8-27B (ESE trellis 96K)` - **new long-context preset**, 96K, port 8080, 39.33 t/s median,
+  free 439 MB (tight), needle 3/3 at 17,676 tokens, QA 23/26, deterministic; use when 96K is needed.
+- `Qwen3.8-27B (ik_llama pure)` - **demoted to fallback/reference only** (desc no longer "THE flagship/
+  daily driver"); known-good pinned ik_llama 15dddc6 fallback, 34.74 t/s @64K / 35.9 @96K reference,
+  88K stable ceiling.
+- `Qwen3.8-27B (ik_llama MTP)` - **removed**: trellis+draft was only measured up to 48K (below the
+  64K floor), ESE MTP on the same trellis file at 88-90K failed too (`failed to allocate compute
+  buffers -> failed to create MTP context`), and no >=64K benefit exists; removes a misleading row.
+- ESE engine, `Muse Glimmer 1.5 30B (ESE)`, and the b13531 Muse preset remain as before (Muse b13531
+  stays the qualified fallback). Preset count stays 22 (remove 1, add 1).
+- Why keep ik_llama installed: it is the known-good fallback on our Windows box; deleting it saves
+  nothing (gitignored, already built) and ESE is still experimental/unqualified on Windows/sm_89.

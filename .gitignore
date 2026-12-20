@@ -11,6 +11,7 @@ Audit/
 llama.cpp/versions/
 beellama.cpp/
 ik_llama.cpp/
+ese.cpp/
 engines/
 
 vllm_research/

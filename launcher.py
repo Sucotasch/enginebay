@@ -722,6 +722,41 @@ ENGINES = {
         
             "--temperature 1.0 --top-p 0.95 --top-k 20 --min-p 0.0 --presence-penalty 0.0 --frequency-penalty 0.0 --repeat-penalty 1.0"),
     },
+    "ese.cpp": {
+        "label": "ESE (Expert Streaming Engine — experimental)",
+        "repo": "xero00000/expert-streaming-engine",
+        "api": "https://api.github.com/repos/xero00000/expert-streaming-engine/releases",
+        "versions_dir": SCRIPT_DIR / "ese.cpp" / "versions",
+        "classify": None,
+        # No per-engine release zips: ESE ships NSIS/MSI installers. We extract the
+        # installer payload by hand and keep only the native llama-server.exe + its
+        # bundled CUDA 12 DLLs in ese.cpp/versions/<version>/ (tested: v2.7.0-cuda).
+        "manual_install": True,
+        "install_hint": (
+            "EXPERIMENTAL — manual install/update only. ESE releases are NSIS/MSI installers, "
+            "not engine zips. Download ESE-Studio_2.7.0_windows-x64-setup.exe from "
+            "https://github.com/xero00000/expert-streaming-engine/releases/tag/v2.7.0, extract it "
+            "(7-Zip works), and copy the contents of ese\\build\\bin\\ into "
+            "ese.cpp\\versions\\v2.7.0-cuda\\. The package already bundles its CUDA 12 DLLs. "
+            "Measured 2026-12-20 on Windows 10 + RTX 4070 Ti SUPER (sm_89): works, but physical "
+            "Windows NVIDIA and Ada are outside the author's verified scope. DENSE ONLY on this box: "
+            "MoE is not usable here - Qwen4-35B-A3B Q4_K_M fails to load with 'expert file identity "
+            "currently requires Linux' (also with --n-cpu-moe 18), and Gemma-4-26B-A4B loads its "
+            "expert cache but the first chat request fails with 'sampling error: invalid vector "
+            "subscript'. Keep MoE on seppia/beellama; see REVIEW.md section 28."
+        ),
+        "default_params": (
+            "-c 65536 -np 1 -ngl 99 -b 1024 -ub 256 -t 5 -tb 6 -fa on "
+            "--cache-type-k q4_0 --cache-type-v q4_0 --jinja --reasoning auto "
+            "--temp 1.0 --min-p 0.0 --top-p 0.95 --top-k 20 --presence-penalty 0.0 --repeat-penalty 1.0"
+        ),
+        # Flags of other engines that ESE's llama-server.exe rejects (verified against its --help
+        # and a failed launch: --no-webui is unknown). Used to reset stale saved params.
+        "incompatible_params": (
+            "--kv-unified", "kvarn", "--kv-tail-tokens", "--spec-draft-n-max", "draft-mtp",
+            "--no-webui", "--embed-host", "--vram-budget", "--drafter", "--quant",
+        ),
+    },
 
 }
 
@@ -730,6 +765,7 @@ DEFAULT_ENGINE = "llama.cpp"
 ENGINES[DEFAULT_ENGINE]["versions_dir"].mkdir(parents=True, exist_ok=True)
 ENGINES["beellama.cpp"]["versions_dir"].mkdir(parents=True, exist_ok=True)
 ENGINES["ik_llama.cpp"]["versions_dir"].mkdir(parents=True, exist_ok=True)
+ENGINES["ese.cpp"]["versions_dir"].mkdir(parents=True, exist_ok=True)
 
 # Backward-compatible aliases
 VERSIONS_DIR = ENGINES["llama.cpp"]["versions_dir"]
@@ -2264,6 +2300,21 @@ class LLMLauncher(QMainWindow):
 
     def _check_updates(self):
         eng = self._current_engine()
+        if eng.get("manual_install"):
+            # Releases are installers (or another non-zip shape), not per-engine builds:
+            # never pretend an automatic download is available; show the exact manual path.
+            self._log(f"{eng['label']}: manual install/update only — releases are not engine zips")
+            self.dl_progress_label.setText("")
+            QMessageBox.information(
+                self,
+                "Manual install required",
+                f"{eng['label']} is not auto-updated.\n\n"
+                f"{eng.get('install_hint', 'Install it manually, then place llama-server.exe into:')}\n\n"
+                f"Versions folder:\n{eng['versions_dir']}\n\n"
+                f"After that, click 'Use' to activate it."
+            )
+            self._refresh_versions_list()
+            return
         if eng.get("manual_build"):
             # No prebuilt binaries for this engine — show build instructions.
             self._log(f"{eng['label']}: no prebuilt releases — build from source")
