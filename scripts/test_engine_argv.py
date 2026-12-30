@@ -103,7 +103,8 @@ check("ese.cpp default params contain no unsupported flag",
       _ese_eng["default_params"])
 check("ese.cpp default params use long, gate-tested flags",
       all(f in _ese_eng["default_params"] for f in ("-c 65536", "-np 1", "-ngl 99", "-fa on", "-b 1024", "-ub 256",
-                                                     "--cache-type-k q4_0", "--cache-type-v q4_0", "--jinja")),
+                                                     "--cache-type-k q4_0", "--cache-type-v q4_0", "--jinja",
+                                                     "--swa-compress", "-ot")),
       _ese_eng["default_params"])
 _ese_v = launcher.default_engine_argv(r"C:\ese\v2.7.1-cuda\llama-server.exe", r"G:\m\x.gguf",
                                       "--temperature 1.0", "127.0.0.1", "8080")
@@ -115,6 +116,26 @@ check("ese.cpp presets carry the low reasoning-effort server default and no --no
           for n, p in json.loads((REPO / "launcher_presets.json").read_text(encoding="utf-8")).items()
           if "(ESE" in n),
       [n for n, p in json.loads((REPO / "launcher_presets.json").read_text(encoding="utf-8")).items() if "(ESE" in n])
+
+# Preset -> engine binding: every preset names the engine it belongs to, and its params carry
+# no flag that engine's incompatible_params rejects. This is the structural fix for the
+# 2026-12-20 mismatch where an engine switch left a stale preset label with default params.
+_all_presets = json.loads((REPO / "launcher_presets.json").read_text(encoding="utf-8"))
+_untagged = [n for n, p in _all_presets.items() if p.get("engine") not in launcher.ENGINES]
+check("every preset is tagged with a registered engine", not _untagged, _untagged)
+_bad_flags = []
+for _n, _p in _all_presets.items():
+    _eng = launcher.ENGINES.get(_p.get("engine"), {})
+    _toks = (_p.get("params") or "").split()
+    for _bad in _eng.get("incompatible_params", ()) or ():
+        if any(_bad in _tok for _tok in _toks):
+            _bad_flags.append((_n, _bad))
+check("no preset carries a flag its declared engine rejects", not _bad_flags, _bad_flags)
+check("legacy Gemma4 no-mmap uses supported --load-mode none on beellama",
+      "--no-mmap" not in _all_presets["Gemma4 no-mmap"]["params"]
+      and "--load-mode none" in _all_presets["Gemma4 no-mmap"]["params"]
+      and _all_presets["Gemma4 no-mmap"]["engine"] == "beellama.cpp",
+      _all_presets["Gemma4 no-mmap"]["params"][:120])
 _q4 = Path(r"G:\Ai\lmstudio-community\Qwen4-35B-A3B-GGUF\Qwen4-35B-A3B-Q4_K_M.gguf")
 _q35 = Path(r"G:\Ai\Models\qwen3.8-27b-IQ4_XS\qwen3.8-27b-IQ4_XS-pure.gguf")
 if _q4.is_file() and _q35.is_file():

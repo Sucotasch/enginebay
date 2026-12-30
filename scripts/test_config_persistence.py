@@ -15,6 +15,7 @@ the user's real launcher_config.json is never touched.
 """
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -28,16 +29,22 @@ import launcher  # noqa: E402
 def main() -> int:
     failures = []
 
-    # --- static guard: the launch path must merge into self.cfg -------------
+    # --- static guard: the launch path and UI saves must merge over a fresh config ---
     src = (REPO / "launcher.py").read_text(encoding="utf-8")
     if 'save_config({\n            "model": model, "binary": binary' in src:
-        failures.append("launch path still writes a fresh dict (not {**self.cfg, ...})")
-    if '**self.cfg,\n            "model": model, "binary": binary' not in src:
-        failures.append("launch path does not merge self.cfg")
+        failures.append("launch path still writes a fresh dict")
+    if "self._persist_ui_state(model=model, binary=binary, host=host, port=port, params=params)" not in src:
+        failures.append("launch path does not persist its UI state through _persist_ui_state")
+    m_persist = re.search(r"def _persist_ui_state\(self.*?(?=\n    def )", src, re.DOTALL)
+    if not m_persist:
+        failures.append("_persist_ui_state helper is missing")
+    else:
+        block = m_persist.group(0)
+        if "cfg = load_config()" not in block or "save_config(cfg)" not in block or "self.cfg = cfg" not in block:
+            failures.append("_persist_ui_state must merge onto a fresh load_config() and refresh self.cfg")
 
     # every save_config call in launcher.py must merge self.cfg or be an
     # explicit merge — flag bare dict literals
-    import re
     for m in re.finditer(r"save_config\(\s*\n?(\s*)\{", src):
         tail = src[m.end() - 1: m.end() + 60]
         if "**self.cfg" not in tail and "**cfg" not in tail:
@@ -56,9 +63,10 @@ def main() -> int:
                   "model": "old.gguf", "port": "8080"}
         scratch.write_text(json.dumps(seeded), encoding="utf-8")
 
-        # emulate exactly what the fixed launch path does
+        # emulate exactly what _persist_ui_state does: fresh load, update, save
         cfg = launcher.load_config()
-        launcher.save_config({**cfg, "model": "new.gguf", "port": "8888"})
+        cfg.update({"model": "new.gguf", "port": "8888"})
+        launcher.save_config(cfg)
 
         after = json.loads(scratch.read_text(encoding="utf-8"))
         if after.get("model_root") != "G:/Ai":

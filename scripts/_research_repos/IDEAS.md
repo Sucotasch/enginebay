@@ -88,3 +88,18 @@ Evidence lives in `RESEARCH.md`, `REVIEW.md` and the `.jsonl` logs next to the b
 | L10 | Recognise the Hugging Face cache as a model source | **CANDIDATE** | Llama-Windows stores models there and shares them with llama.cpp |
 | L11 | Let `--fit` size ctx/ngl for models we have not measured | **OPEN (contradicts our data)** | LlamaForge relies on it; our measurements say fit under-reserves and ignores `-ot` (#33908). Maybe fit is fine when we do not pin anything and the model is not PLE/backbone-split |
 
+## H. Model surgery — gguf-guillotine (experimental, parked 2026-12-27)
+
+See `GGUF_GUILLOTINE.md` for our read-only checks, numbers, risks and the re-check plan.
+
+| ID | Idea | Status | Evidence / verdict |
+|---|---|---|---|
+| GS1 | Physically prune low-salience MoE experts directly in GGUF v3 (no re-quantization), possibly freeing memory for longer context or higher quant | **PARKED — upstream 160E v2 quality warning (2026-12-29)** | Rule 0 still excludes it as a normal preset (derived copy). Upstream README now reproduces incoherent replies and negation errors on 160E v2; issue #3 says 160E 3/4-bit is much worse than original 2/3-bit and loops; original 256E recommended. No further GPU testing; do not use V2. |
+
+## I. PolyStrata engine candidate (tested 2026-12-27)
+
+Full results: `POLYSTRATA.md`.
+
+| ID | Idea | Status | Evidence / verdict |
+|---|---|---|---|
+| P1 | Add PolyStrata `strata-poly` as another GGUF-in-place engine | **CANDIDATE — tested, not integrated; long-context speed gain not shown** | Rule 0 passes; 64K short-prompt medians: Qwen4 103.28, Gemma4 99.90, Inkling 96.51 t/s; QA 26/26 (Qwen4 high reasoning), Gemma4 25/26, Inkling 26/26; needle 3/3. Qwen4 loads at 128K/256K and passes needle 3/3 (56K/113K-prompt tokens), but the 6-sample medians 104.13/101.66 were short prompts at high capacity; with a **filled ~112,940-token prompt** PolyStrata 70.5 t/s vs seppia v0.6.4 67.8 t/s (~4%), prefill equal (~53.1/53.2 s). Open gates: Qwen4/Inkling nondeterministic at temp 0; QA at 128K/256K not run; Inkling small-card flags; longer contexts only on Qwen4. |

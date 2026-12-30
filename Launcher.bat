@@ -1,4 +1,8 @@
 @echo off
-REM Запуск GUI лаунчера (fallback — используйте Launcher.vbs для запуска без консоли)
+REM EngineBay GUI launcher: prefer the project's .venv, fall back to pythonw on PATH.
 cd /d "%~dp0"
-start /b pythonw launcher.py
+if exist ".venv\Scripts\pythonw.exe" (
+    start "" /b ".venv\Scripts\pythonw.exe" launcher.py
+) else (
+    start /b pythonw launcher.py
+)

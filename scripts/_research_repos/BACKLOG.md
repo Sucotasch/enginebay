@@ -5,6 +5,8 @@ Rule 0 (AGENTS.md): an engine runs a standard GGUF in place. Everything below re
 Sources: `IDEAS.md` (A–G), `REVIEW.md` §14–§19. "Steal" = reimplement the idea in our launcher,
 not the code (their licences differ: Unsloth AGPL, Quartermaster MIT, giga-strata unknown).
 
+> Status note (2026-12-21): **DONE below means code/CLI/tests exist, not that the feature is fully integrated into a polished user workflow.** See `REVIEW.md` §37 for a feature-by-feature audit of what is GUI-visible, partial or still only CLI/candidate (doctor UI only became working in §37; F7 autotuner is CLI-only; L1/L2/L3 etc. remain candidates).
+
 ## 1. Engine integration (real targets)
 
 | # | Engine | Why it passes Rule 0 | What it brings | Steps |

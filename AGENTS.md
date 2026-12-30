@@ -35,9 +35,57 @@ Qwen4-35B-A3B Q4_K_M at 256K, **68.1 t/s** (seppia, measured 2026-12-13).
   median, free 439 MB, QA 23/26 + needle 3/3) are primary; `Qwen3.8-27B (ik_llama pure)` is
   fallback/reference; the old `(ik_llama MTP)` preset was removed (trellis+draft only measured up to
   48K, below our 64K floor).
-- **Presets never store model paths** — `launcher_presets.json` carries `params/host/port`
+- **Presets never store model paths** — `launcher_presets.json` carries `params/host/port/desc/engine/model_hint`
   only (user rule). Every preset must carry a non-empty `desc` (which model, which engine,
   when to use) — enforced by `scripts/test_preset_desc.py`; `_save_preset` preserves it.
+  Since 2026-12-20 every preset declares `engine` (an `ENGINES` id): selecting a preset switches
+  the engine to that id and applies its params (one-click pairing, no manual engine choice); a
+  later manual engine change resets params to engine defaults and clears the preset label to
+  `(none)`. `scripts/test_engine_argv.py` checks tags are registered and no preset carries a flag
+  its engine's `incompatible_params` rejects. Legacy `Gemma4 no-mmap` uses `--load-mode none`
+  (`--no-mmap` is rejected by current llama.cpp/beellama builds).
+- **Update checks list all non-draft releases including pre-release/nightly builds**, labelled
+  `[pre-release]` in the version dialog. The old `Show preview` checkbox/filter was removed
+  2026-12-20: usable llama.cpp/beellama/seppia builds are nightlies (API `prerelease: true`) and
+  the API slice is the latest 10 releases, so unchecked preview hid everything and made updates
+  look unavailable unless re-ticked. ESE remains manual-install (its releases are installers).
+- **Main window: ORIGINAL dark UI restored 2026-12-21 at the user's request** (layout and
+  `DARK_STYLESHEET` from commit `26e016f`; groups Model, llama-server, Host/Port/warmup, Preset,
+  Launch Parameters, Engine/versions, Command, Log). Every 2026-12-21 experimental UI redesign
+  (six-section, light theme, accordions, two-column workspace) was rejected and removed — do not
+  reintroduce them unasked. Functional fixes made after `26e016f` remain in code: preset engine
+  auto-switch + clearing/custom labeling + preset persistence (`_persist_ui_state`,
+  `_ensure_engine_binary`, `_set_params_text`), Muse-safe ESE defaults/preset JSON, async Stop,
+  stale-VRAM-record guard, host/port sync, venv launcher preference, doctor encoding fix.
+  Active wiring is the original `_build_ui` plus `params_text.textChanged -> _on_params_changed`
+  and `host_entry.editingFinished -> _on_host_changed`. Some helpers added for the rejected UI
+  remain dead (`_update_plan_summary` returns without `plan_label`, `_show_doctor_dialog`,
+  `_show_launch_command_dialog`); the active UI has no Doctor button. Experimental UI backup and
+  removed `scripts/test_ui_scenarios.py` live outside the repo in `%TEMP%`; tests are the original
+  HEAD `test_preset_desc.py` plus engine/persistence tests that still pass.
+- **Persistence invariant:** never save a stale `self.cfg` from a UI handler. Use
+  `_persist_ui_state(**extra)`, which merges the current UI state onto a fresh `load_config()` and
+  refreshes `self.cfg` — used by launch, close, preset/engine selection, Use version, Save log,
+  warmup and host/port commit. Programmatic params changes go through `_set_params_text` (do not
+  mean Custom); a user edit that differs from the selected preset clears the label to `(none)`.
+  `preset` is stored/restored only on an exact engine+params match (with exact-match recovery for
+  older configs). `_ensure_engine_binary()` fills a blank/foreign binary on first run and on
+  preset/engine switch; an empty binary is not a valid engine choice. `scripts/test_config_persistence.py`
+  pins the fresh-merge invariant.
+- **Boot path matters:** `Launcher.bat` → `start /b pythonw launcher.py` → `main()` →
+  `_install_excepthooks()` (module-level, before `QApplication`). After bulk method edits always
+  run the real entry point, not just import the module: a bad refactor once deleted the
+  module-level `_install_excepthooks` definition and `pythonw` died with `NameError` before any
+  window appeared. (The temporary `test_ui_scenarios.py` guard was removed with the rejected UI;
+  always smoke-test `Launcher.bat` after bulk edits.)
+- **Runtime honesty:** `Launcher.bat`/`Launcher.vbs` now prefer `.venv\Scripts\pythonw.exe` when
+  present, falling back to PATH `pythonw`; `setup-deps.bat` targets system Python. The release zip
+  from `scripts/package_release.py` is git-tracked files only — no bundled Python/venv, so it is
+  NOT a download-and-run standalone exe yet (needs PyInstaller/Nuitka or embedded Python). Doctor
+  is invoked with `PYTHONIOENCODING=utf-8`/`PYTHONUTF8=1` and itself uses ASCII section rules +
+  `errors="replace"` so cp1251 pipes never crash it. See REVIEW §37 for the honest backlog audit:
+  CLI/backend "DONE" in BACKLOG does not mean GUI-integrated; F7 is CLI-only, F5 partial,
+  L1/L2/L3/L5/L6 etc. are still candidates/partial.
 - Machine-local, git-ignored, never edit-portable: `launcher_config.json`,
   `launcher_history.json`, `vram_records.json`, `logs/`.
 - **No CI, no pytest, no lint/format config.** "Tests" = standalone `scripts/test_*.py`
@@ -804,3 +852,10 @@ path `v0.4.3-cuda-13.3` is not installed**, set `LLAMA_SERVER` to
 `stop-llama.bat`, `Launcher.vbs` / `python launcher.py` (GUI),
 `launch-hermes-llama.bat` (server + Hermes client), `setup-deps.bat` (pip install),
 `python scripts/smoke_test.py` (needs a running server), `python scripts/probe_hardware.py`.
+
+- UI update 2026-12-21: original dark UI kept; `Show preview` removed; `Doctor` button added in utilities row.
+
+## freeweights decensor mode (first pass, 2026-12-30)
+
+- Optional default-off Decensor cluster in the Engine row, visible only for llama.cpp when the active binary is a freeweights-patched build (--help probe; marked versions via freeweights.json). Checkbox + strength spin (0-1 step 0.05, default 0.85); one confirmation per session; badge while a decensor launch is active; decensor_strength is persisted, decensor_on never is. Hidden/forced OFF for stock llama.cpp and other engines; manual --decensor in params is allowed (no duplicate append); presets schema unchanged; VRAM record stays keyed to base params with +32 MiB guard allowance.
+- Installed marked build: llama.cpp/versions/b13815-cuda-13.1+fw/ (b13815 + freeweights upstream patch + local two-hunk port; see scripts/_research_repos/FREEWEIGHTS_PLAN.md and FREEWEIGHTS_PHASE0.md). Auto-patching new versions is deferred; stock updates stay unchanged. Tests: scripts/test_decensor.py (in 	est_no_live_writes.py). No commit/push was done for this feature yet.

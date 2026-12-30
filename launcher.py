@@ -25,7 +25,7 @@ from PyQt6.QtWidgets import (
     QGroupBox, QLineEdit, QPushButton, QLabel, QComboBox,
     QTextEdit, QListWidget, QListWidgetItem, QCheckBox, QFileDialog,
     QMessageBox, QInputDialog, QDialog, QMenu, QTableWidget, QTableWidgetItem, QFormLayout,
-    QAbstractItemView,
+    QAbstractItemView, QSizePolicy, QFrame, QPlainTextEdit, QGridLayout, QDoubleSpinBox,
 )
 
 
@@ -409,6 +409,79 @@ def default_engine_argv(binary: str, model: str, params: str,
     return argv
 
 
+DECENSOR_DEFAULT_STRENGTH = 0.85
+DECENSOR_VRAM_ALLOWANCE_MB = 32
+FREEWEIGHTS_MANIFEST_NAME = "freeweights.json"
+_DECENSOR_PROBE_CACHE: dict[tuple[str, int, int], bool] = {}
+
+
+def clamp_decensor_strength(value) -> float:
+    """UI/config strength: finite, clamped to 0..1, rounded to 2 decimals."""
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return DECENSOR_DEFAULT_STRENGTH
+    if v != v or v in (float("inf"), float("-inf")):
+        return DECENSOR_DEFAULT_STRENGTH
+    return round(max(0.0, min(1.0, v)), 2)
+
+
+def decensor_cli_args(enabled: bool, supported: bool, strength: float) -> list[str]:
+    """Pure argv helper: only an explicitly enabled, capable build gets flags."""
+    if not enabled:
+        return []
+    if not supported:
+        raise ValueError("decensor requested but this binary does not support --decensor")
+    return ["--decensor", "--decensor-strength", f"{clamp_decensor_strength(strength):g}"]
+
+
+def params_has_decensor_flag(params: str) -> bool:
+    """True when the user typed the flag directly into Launch Parameters."""
+    return bool(re.search(r"(?<!\S)--decensor(?!\S)", params or ""))
+
+
+def read_freeweights_manifest(version_dir: Path) -> dict | None:
+    """Manifest written beside a locally built freeweights-patched version.
+
+    It is provenance/marking only; binary_supports_decensor() is the truth for
+    whether the UI may offer the switch.
+    """
+    try:
+        data = json.loads((Path(version_dir) / FREEWEIGHTS_MANIFEST_NAME).read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(data, dict) or data.get("freeweights") is not True:
+        return None
+    return data
+
+
+def binary_supports_decensor(binary: str) -> bool:
+    """Probe `llama-server.exe --help` once per binary (path+mtime+size cache)."""
+    if not binary:
+        return False
+    try:
+        p = Path(binary)
+        st = p.stat()
+        key = (str(p.resolve()), int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        return False
+    if key in _DECENSOR_PROBE_CACHE:
+        return _DECENSOR_PROBE_CACHE[key]
+    ok = False
+    try:
+        cp = subprocess.run(
+            [str(p), "--help"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            timeout=8, encoding="utf-8", errors="replace",
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        out = cp.stdout or ""
+        ok = "--decensor" in out
+    except Exception:
+        ok = False
+    _DECENSOR_PROBE_CACHE[key] = ok
+    return ok
+
+
 def seppia_argv(binary: str, model: str, params: str, host: str, port: str) -> list[str]:
     """seppia's shape: `seppia serve <model.gguf> --port N ...`.
 
@@ -747,8 +820,11 @@ ENGINES = {
         ),
         "default_params": (
             "-c 65536 -np 1 -ngl 99 -b 1024 -ub 256 -t 5 -tb 6 -fa on "
-            "--cache-type-k q4_0 --cache-type-v q4_0 --jinja --reasoning auto "
-            "--temp 1.0 --min-p 0.0 --top-p 0.95 --top-k 20 --presence-penalty 0.0 --repeat-penalty 1.0"
+            "--cache-type-k q4_0 --cache-type-v q4_0 "
+            "--cache-type-k-swa f16 --cache-type-v-swa f16 --swa-compress "
+            "-ot \"^token_embd\\.weight=CPU\" --jinja --reasoning auto "
+            "--temp 1.0 --min-p 0.0 --top-p 0.95 --top-k 20 --presence-penalty 0.0 --repeat-penalty 1.0 "
+            "--no-mmproj-offload"
         ),
         # Flags of other engines that ESE's llama-server.exe rejects (verified against its --help
         # and a failed launch: --no-webui is unknown). Used to reset stale saved params.
@@ -791,11 +867,15 @@ def get_installed_versions(versions_dir: Path, active_path: str | None = None,
                 is_active = active_path == exe_str
             elif not active_path and LLAMA_SERVER:
                 is_active = str(LLAMA_SERVER).startswith(str(d))
+            manifest = read_freeweights_manifest(d)
+            if manifest is None and exe.exists():
+                manifest = read_freeweights_manifest(exe.parent)
             versions.append({
                 "name": d.name,
                 "path": exe_str,
                 "dir": str(d),
                 "active": is_active,
+                "freeweights": manifest,
             })
     return versions
 
@@ -1111,6 +1191,15 @@ QTextEdit {
 QTextEdit#logView {
     background-color: #1e1e1e;
     color: #cccccc;
+}
+QPlainTextEdit {
+    background-color: #1e1e1e;
+    color: #cccccc;
+    border: 1px solid #333;
+    border-radius: 3px;
+    padding: 6px;
+    font-family: Consolas, monospace;
+    font-size: 9pt;
 }
 QComboBox {
     background-color: #2d2d2d;
@@ -1558,9 +1647,12 @@ class LLMLauncher(QMainWindow):
         self.vram_baseline_mb: int | None = None  # used VRAM before launch (PDH)
         self._server_ready = False                 # got "listening on" this launch
         self._server_busy = False                  # a request is in flight (log-tracked)
+        self._stopping = False                     # Stop worker is draining/killing the child
         self._launch_model: str | None = None      # for post-load VRAM recording
         self._launch_params: str | None = None
         self._launch_engine: str | None = None
+        self._launch_decensor: tuple[bool, float] | None = None
+        self._decensor_confirm_shown = False
 
         self._log_signal.connect(self._log)
         self._set_status_signal.connect(self._set_status)
@@ -1794,7 +1886,7 @@ class LLMLauncher(QMainWindow):
         self.params_text = QTextEdit()
         self.params_text.setPlainText(ENGINES[DEFAULT_ENGINE]["default_params"])
         self.params_text.setMaximumHeight(90)
-        self.params_text.textChanged.connect(self._update_preview)
+        self.params_text.textChanged.connect(self._on_params_changed)
         grp_params_layout.addWidget(self.params_text, 1)
 
         paste_btn = QPushButton("\U0001f4cb")
@@ -1830,9 +1922,53 @@ class LLMLauncher(QMainWindow):
         self.engine_combo = QComboBox()
         for eid, eng in ENGINES.items():
             self.engine_combo.addItem(eng["label"], eid)
-        self.engine_combo.currentIndexChanged.connect(self._on_engine_changed)
-        engine_row.addWidget(self.engine_combo, 1)
-        grp_versions_layout.addLayout(engine_row)
+            self.engine_combo.currentIndexChanged.connect(self._on_engine_changed)
+            engine_row.addWidget(self.engine_combo, 1)
+
+            # freeweights is offered only when the active llama.cpp binary actually
+            # supports --decensor. The whole cluster is hidden otherwise (no disabled ghost).
+            self.decensor_box = QWidget()
+            _dec_lay = QHBoxLayout(self.decensor_box)
+            _dec_lay.setContentsMargins(0, 0, 0, 0)
+            _dec_lay.setSpacing(4)
+            self.decensor_cb = QCheckBox("Decensor")
+            self.decensor_cb.setToolTip(
+                "Decensor — experimental freeweights runtime (same GGUF, no weight edits).\n"
+                "Removes refusal directions; the model may comply with unsafe or injected\n"
+                "requests, especially when tools are enabled. For controlled comparisons only.")
+            self.decensor_cb.setChecked(False)
+            _dec_lay.addWidget(self.decensor_cb)
+            self.decensor_spin = QDoubleSpinBox()
+            self.decensor_spin.setRange(0.0, 1.0)
+            self.decensor_spin.setSingleStep(0.05)
+            self.decensor_spin.setDecimals(2)
+            self.decensor_spin.setFixedWidth(64)
+            self.decensor_spin.setToolTip(
+                "Decensor strength 0–1 (0.65 gentle, 0.85 balanced, 1.0 full; default 0.85).\n"
+                "Set when the checkbox is enabled; applies at the next Start.")
+            try:
+                self.decensor_spin.setValue(clamp_decensor_strength(
+                    self.cfg.get("decensor_strength", DECENSOR_DEFAULT_STRENGTH)))
+            except Exception:
+                self.decensor_spin.setValue(DECENSOR_DEFAULT_STRENGTH)
+            self.decensor_spin.setEnabled(False)
+            _dec_lay.addWidget(self.decensor_spin)
+            self.decensor_warn = QLabel("⚠ removes refusals; tools risk")
+            self.decensor_warn.setStyleSheet("color: #d29922; font-size: 8pt;")
+            self.decensor_warn.setToolTip(
+                "Experimental: refusal behavior is reduced at runtime. With tools enabled,\n"
+                "the model may carry out unsafe or prompt-injected actions. Use only for\n"
+                "explicit A/B comparisons on your own models.")
+            _dec_lay.addWidget(self.decensor_warn)
+            self.decensor_box.setVisible(False)
+            engine_row.addWidget(self.decensor_box)
+            self.decensor_badge = QLabel("")
+            self.decensor_badge.setStyleSheet("color: #d29922; font-weight: bold; font-size: 8pt;")
+            self.decensor_badge.setVisible(False)
+            engine_row.addWidget(self.decensor_badge)
+            self.decensor_cb.toggled.connect(self._on_decensor_toggled)
+            self.decensor_spin.valueChanged.connect(self._on_decensor_strength_changed)
+            grp_versions_layout.addLayout(engine_row)
 
         self.versions_list = QListWidget()
         self.versions_list.setMaximumHeight(80)
@@ -1866,10 +2002,6 @@ class LLMLauncher(QMainWindow):
         self.dl_progress_label.setStyleSheet("color: #888; font-size: 8pt;")
         vbtn_layout.addWidget(self.dl_progress_label)
 
-        self.preview_cb = QCheckBox("Show preview")
-        self.preview_cb.setToolTip("Show pre-release/preview builds (unstable)")
-        vbtn_layout.addWidget(self.preview_cb)
-
         grp_versions_layout.addLayout(vbtn_layout)
         main_layout.addWidget(grp_versions)
 
@@ -1889,6 +2021,13 @@ class LLMLauncher(QMainWindow):
         btn_layout.addWidget(self.stop_btn)
 
         btn_layout.addStretch()
+
+        self.doctor_btn = QPushButton("Doctor")
+        self.doctor_btn.setObjectName("browseBtn")
+        self.doctor_btn.setToolTip("Health check: config, engines/DLLs, VRAM, clients, presets and disk. "
+                                   "Read-only — no model is started.")
+        self.doctor_btn.clicked.connect(self._show_doctor_dialog)
+        btn_layout.addWidget(self.doctor_btn)
 
         self.log_save_cb = QCheckBox("\U0001f4be Save log")
         self.log_save_cb.setChecked(self.cfg.get("log_save", False))
@@ -1928,6 +2067,7 @@ class LLMLauncher(QMainWindow):
         # ── Connect signals ──
         self.model_entry.textChanged.connect(self._update_preview)
         self.host_entry.textChanged.connect(self._update_preview)
+        self.host_entry.editingFinished.connect(self._on_host_changed)
         # Commit on focus-out/Enter only: the handler writes the USER'S client
         # configs, and typing "8080" used to persist :8, :80 and :808 on the way
         # (Audit.md F-02).
@@ -2014,7 +2154,7 @@ class LLMLauncher(QMainWindow):
         """F6: two-way view over the params string."""
         dlg = FieldsDialog(self, self.params_text.toPlainText())
         if dlg.exec() and dlg.result_params is not None:
-            self.params_text.setPlainText(dlg.result_params)
+            self._set_params_text(dlg.result_params)
             self._log("Parameters edited as fields (unmodelled flags preserved)")
 
     def _plan_inputs(self, title: str):
@@ -2047,7 +2187,7 @@ class LLMLauncher(QMainWindow):
             plan["notes"].append("This engine ignores --n-cpu-moe: nothing to apply but the context.")
         dlg = FitDialog(self, plan)
         if dlg.exec() and plan.get("params"):
-            self.params_text.setPlainText(plan["params"])
+            self._set_params_text(plan["params"])
             self._log(f"Fit: ncmoe={plan.get('ncmoe')} predicted free "
                       f"{plan.get('predicted_free_mb')} MB at {plan.get('ctx', ctx) // 1024}K")
 
@@ -2062,7 +2202,7 @@ class LLMLauncher(QMainWindow):
         dlg = ContextDialog(self, rows, total)
         if not dlg.exec() or not dlg.picked:
             return
-        self.params_text.setPlainText(rewrite_ctx(params, dlg.picked, eng))
+        self._set_params_text(rewrite_ctx(params, dlg.picked, eng))
         chosen = next(r for r in rows if r["ctx"] == dlg.picked)
         need = "unknown" if chosen["need_mb"] is None else f"{chosen['need_mb']} MB"
         self._log(f"Context {dlg.picked // 1024}K applied - VRAM need {need} "
@@ -2070,18 +2210,25 @@ class LLMLauncher(QMainWindow):
 
     def _open_library(self):
         """Model library picker: search + fit dots + GGUF metadata."""
-        dlg = ModelLibraryDialog(self.cfg, load_vram_records(), self)
+        dlg = ModelLibraryDialog(load_config(), load_vram_records(), self)
+        self.cfg = load_config()  # the dialog may have changed the root or rescanned the cache
         if dlg.exec() and dlg.selected_path:
             self.model_entry.setText(dlg.selected_path)
             save_history(dlg.selected_path, self.history)
 
     def _browse_binary(self):
         path, _ = QFileDialog.getOpenFileName(
-            self, "Select llama-server.exe", "",
+            self, "Choose engine executable", "",
             "Executable (*.exe);;All files (*.*)"
         )
         if path:
             self.bin_entry.setText(path)
+            self._refresh_versions_list()
+            self._update_preview()
+            try:
+                self._persist_ui_state()
+            except Exception:
+                pass
 
     def _show_recent(self):
         if not self.history:
@@ -2095,13 +2242,120 @@ class LLMLauncher(QMainWindow):
             action.triggered.connect(lambda checked, v=p: self.model_entry.setText(v))
         menu.exec(self.recent_btn.mapToGlobal(self.recent_btn.rect().bottomLeft()))
 
+    def _decensor_supported_now(self) -> bool:
+        """The switch exists only for llama.cpp whose active binary has the patch."""
+        if not hasattr(self, "decensor_box") or self._current_engine_id() != "llama.cpp":
+            return False
+        return binary_supports_decensor(self.bin_entry.text().strip())
+
+    def _update_decensor_badge(self) -> None:
+        if not hasattr(self, "decensor_badge"):
+            return
+        active = getattr(self, "_launch_decensor", None)
+        if active:
+            self.decensor_badge.setText(f"● ON {float(active[1]):.2f}")
+            self.decensor_badge.setToolTip("Decensor is active for the running server (experimental freeweights)")
+            self.decensor_badge.setVisible(True)
+        else:
+            self.decensor_badge.setText("")
+            self.decensor_badge.setVisible(False)
+
+    def _sync_decensor_controls(self) -> None:
+        """Show the cluster only when supported; otherwise hide and force OFF."""
+        if not hasattr(self, "decensor_box"):
+            return
+        supported = self._decensor_supported_now()
+        if not supported:
+            self.decensor_cb.blockSignals(True)
+            self.decensor_cb.setChecked(False)
+            self.decensor_cb.blockSignals(False)
+            self.decensor_spin.setEnabled(False)
+            self.decensor_box.setVisible(False)
+        else:
+            self.decensor_box.setVisible(True)
+            self.decensor_spin.setEnabled(self.decensor_cb.isChecked())
+        self._update_decensor_badge()
+
+    def _confirm_decensor_once(self) -> bool:
+        if getattr(self, "_decensor_confirm_shown", False):
+            return True
+        box = QMessageBox(self)
+        box.setWindowTitle("Enable decensor? (experimental freeweights)")
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setText(
+            "Decensor removes refusal directions at runtime. The GGUF is not modified.\n\n"
+            "The model may comply with unsafe requests or prompt-injected instructions, "
+            "especially when tools are enabled. Use it only for controlled comparisons "
+            "on your own models.")
+        box.setInformativeText(
+            "Default-off. This confirmation is shown once per launcher session; "
+            "strength can be set from 0.65 (gentle) to 0.85 (balanced) to 1.0 (full).")
+        enable = box.addButton("Enable", QMessageBox.ButtonRole.AcceptRole)
+        cancel = box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(cancel)
+        box.exec()
+        if box.clickedButton() is enable:
+            self._decensor_confirm_shown = True
+            return True
+        return False
+
+    def _on_decensor_toggled(self, checked: bool) -> None:
+        if checked:
+            if not self._decensor_supported_now():
+                self.decensor_cb.blockSignals(True)
+                self.decensor_cb.setChecked(False)
+                self.decensor_cb.blockSignals(False)
+                self.decensor_spin.setEnabled(False)
+                return
+            if not self._confirm_decensor_once():
+                self.decensor_cb.blockSignals(True)
+                self.decensor_cb.setChecked(False)
+                self.decensor_cb.blockSignals(False)
+                self._log("Decensor: enabling cancelled")
+            else:
+                self._log(
+                    f"Decensor: armed for next launch at strength "
+                    f"{self.decensor_spin.value():.2f} (experimental; reduces refusals, tools risk)")
+        else:
+            self._log("Decensor: off for next launch")
+        self.decensor_spin.setEnabled(self.decensor_cb.isChecked() and self._decensor_supported_now())
+        self._update_preview()
+        self._update_decensor_badge()
+
+    def _on_decensor_strength_changed(self, *_args) -> None:
+        try:
+            self._persist_ui_state()
+        except Exception:
+            pass
+        self._update_preview()
+        self._update_decensor_badge()
+
     def _on_preset_selected(self, name: str):
         if name == "(none)" or name not in self.presets:
             self.preset_combo.setToolTip("")
+            self._sync_preset_buttons()
             return
+        p = self.presets[name]
+        # A tagged preset owns its engine: selecting it switches the engine too, so the
+        # params and the engine cannot drift apart. (The old manual pairing produced the
+        # 2026-12-20 bug: the combo showed the Muse ESE preset while generic ese.cpp
+        # defaults were launched, because the engine had been changed afterwards.)
+        target = p.get("engine")
+        if target:
+            if target not in ENGINES:
+                self._log(f'Preset "{name}" wants unknown engine {target!r}; keeping {self._current_engine_id()}')
+            elif target != self._current_engine_id():
+                idx = self.engine_combo.findData(target)
+                if idx >= 0:
+                    self.engine_combo.setCurrentIndex(idx)  # _on_engine_changed loads defaults + clears combo
+                    self.preset_combo.blockSignals(True)
+                    self.preset_combo.setCurrentText(name)
+                    self.preset_combo.blockSignals(False)
+                    self._log(f'Engine switched to {ENGINES[target]["label"]} for preset "{name}"')
+                else:
+                    self._log(f'Engine {target} for preset "{name}" is missing from the engine selector')
         # Keep the closed-combo tooltip in sync with the selected preset
         self.preset_combo.setToolTip(self._preset_tooltip(name))
-        p = self.presets[name]
         # Presets are model-agnostic (params only), but params are engine-specific:
         # warn if the selected preset carries flags the current engine cannot parse,
         # otherwise they would crash the server at launch (exit 1, help dump).
@@ -2125,12 +2379,16 @@ class LLMLauncher(QMainWindow):
                           QMessageBox.ButtonRole.DestructiveRole)
             box.exec()
             if box.clickedButton() == defaults_btn:
-                self.params_text.setPlainText(eng["default_params"])
+                self._clear_preset_selection()
+                self._set_params_text(eng["default_params"])
                 self._log(f"Loaded {eng['label']} defaults instead")
-                self._update_preview()
+                try:
+                    self._persist_ui_state()
+                except Exception:
+                    pass
                 return
         if "params" in p:
-            self.params_text.setPlainText(p["params"])
+            self._set_params_text(p["params"])
         if "host" in p:
             self.host_entry.setText(p["host"])
         if "port" in p:
@@ -2140,7 +2398,12 @@ class LLMLauncher(QMainWindow):
         # silently keep the old port (Audit.md F-02).
         self._sync_client_ports()
         self._update_preview()
+        self._sync_preset_buttons()
         self._log(f'Preset "{name}" loaded')
+        try:
+            self._persist_ui_state()
+        except Exception:
+            pass
 
     def _find_incompatible(self, params: str) -> list[str]:
         """Return incompatible-param substrings found in a params string for the
@@ -2175,13 +2438,18 @@ class LLMLauncher(QMainWindow):
             "params": self.params_text.toPlainText().strip(),
             "host": self.host_entry.text().strip(),
             "port": self.port_entry.text().strip(),
+            "engine": self._current_engine_id(),
         }
+        if existing.get("model_hint"):
+            entry["model_hint"] = existing["model_hint"]
         if desc.strip():
             entry["desc"] = desc.strip()
         self.presets[name] = entry
         save_presets(self.presets)
         self._refresh_preset_menu()
         self._log(f'Preset "{name}" saved')
+        if hasattr(self, "preset_combo"):
+            self.preset_combo.setCurrentText(name)
 
     def _delete_preset(self):
         name = self.preset_combo.currentText()
@@ -2198,6 +2466,12 @@ class LLMLauncher(QMainWindow):
         """Tooltip for a preset row: name + its usage note (desc) + port."""
         p = self.presets.get(name) or {}
         lines = [name]
+        engine_id = p.get("engine")
+        if engine_id in ENGINES:
+            lines.append(f"Engine: {ENGINES[engine_id]['label']}")
+        hint = p.get("model_hint")
+        if hint:
+            lines.append(f"Model family: {hint}")
         desc = (p.get("desc") or "").strip()
         if desc:
             lines += ["", desc]
@@ -2221,29 +2495,23 @@ class LLMLauncher(QMainWindow):
         self.preset_combo.setCurrentIndex(0)
         self.preset_combo.setToolTip("")
         self.preset_combo.blockSignals(False)
+        self._sync_preset_buttons()
+
+    # ── Llama.cpp versions ───────────────────────────────────────────
 
     def _paste_params(self):
         clipboard = QApplication.clipboard()
         text = clipboard.text() if clipboard else ""
         if not text:
             return
-        conflicts = []
-        if "--port" in text:
-            conflicts.append("--port")
-        if "--host" in text:
-            conflicts.append("--host")
-        if "--alias" in text:
-            conflicts.append("--alias")
+        conflicts = [flag for flag in ("--port", "--host", "--alias") if flag in text]
         if conflicts:
             QMessageBox.warning(
                 self, "Warning",
                 f"Pasted text contains {', '.join(conflicts)}.\n"
                 f"Remove them manually - host/port are set in the GUI."
             )
-        self.params_text.setPlainText(text.strip())
-        self._update_preview()
-
-    # ── Llama.cpp versions ───────────────────────────────────────────
+        self._set_params_text(text.strip())
 
     def _current_engine(self) -> dict:
         eid = self.engine_combo.currentData() if hasattr(self, "engine_combo") else None
@@ -2253,6 +2521,204 @@ class LLMLauncher(QMainWindow):
         eid = self.engine_combo.currentData() if hasattr(self, "engine_combo") else DEFAULT_ENGINE
         return eid if eid in ENGINES else DEFAULT_ENGINE
 
+    # ── UI state helpers ─────────────────────────────────────────────
+    def _preset_for_params(self, params: str) -> str:
+        """Name of the selected preset only while its params are still exactly active."""
+        if not hasattr(self, "preset_combo"):
+            return ""
+        name = self.preset_combo.currentText()
+        p = self.presets.get(name) or {}
+        return name if p and (p.get("params") or "").strip() == (params or "").strip() else ""
+
+    def _ui_state(self) -> dict:
+        params = self.params_text.toPlainText().strip()
+        return {
+            "model": self.model_entry.text().strip(),
+            "binary": self.bin_entry.text().strip(),
+            "host": self.host_entry.text().strip() or HOST,
+            "port": self.port_entry.text().strip() or PORT,
+            "params": params,
+            "engine_id": self._current_engine_id(),
+            "warmup_on": self.warm_cb.isChecked(),
+            "warmup_text": self.warm_entry.text().strip(),
+            "log_save": self.log_save_cb.isChecked(),
+            "preset": self._preset_for_params(params),
+            "decensor_strength": (round(float(self.decensor_spin.value()), 2)
+                                   if hasattr(self, "decensor_spin") else DECENSOR_DEFAULT_STRENGTH),
+        }
+
+    def _persist_ui_state(self, **extra) -> None:
+        """Write the current coherent UI state over a FRESH config read.
+
+        Never save a stale self.cfg copy: before this, toggling warmup or Save log
+        after a launch could overwrite model/binary/params that the launch had
+        just persisted. Merge onto load_config() and refresh self.cfg afterwards.
+        """
+        cfg = load_config()
+        cfg.update(self._ui_state())
+        cfg.update(extra)
+        save_config(cfg)
+        self.cfg = cfg
+
+    def _sync_preset_buttons(self) -> None:
+        if hasattr(self, "delete_preset_btn"):
+            name = self.preset_combo.currentText()
+            self.delete_preset_btn.setEnabled(self.preset_combo.currentIndex() > 0 and name in self.presets)
+
+    def _sync_version_buttons(self, *_) -> None:
+        if not hasattr(self, "use_version_btn"):
+            return
+        row = self.versions_list.currentRow()
+        ok = 0 <= row < len(self.installed_versions)
+        self.use_version_btn.setEnabled(ok and bool(self.installed_versions[row].get("path"))
+                                        and not self.installed_versions[row].get("active"))
+        self.delete_version_btn.setEnabled(ok and not self.installed_versions[row].get("active"))
+
+    def _set_params_text(self, text: str) -> None:
+        """Programmatic params change: it must not turn the active preset into Custom."""
+        self._setting_params = True
+        try:
+            self.params_text.setPlainText(text)
+        finally:
+            self._setting_params = False
+        if hasattr(self, "preset_combo"):
+            name = self.preset_combo.currentText()
+            p = self.presets.get(name) or {}
+            if p and (p.get("params") or "").strip() != self.params_text.toPlainText().strip():
+                self._clear_preset_selection(
+                    tooltip="Custom parameters (edited from a preset). Pick a preset again to restore it.")
+        self._update_preview()
+
+    def _clear_preset_selection(self, *, tooltip: str = "") -> None:
+        if not hasattr(self, "preset_combo"):
+            return
+        self.preset_combo.blockSignals(True)
+        self.preset_combo.setCurrentIndex(0)
+        self.preset_combo.setToolTip(tooltip)
+        self.preset_combo.blockSignals(False)
+        self._sync_preset_buttons()
+
+    def _on_params_changed(self) -> None:
+        if not getattr(self, "_setting_params", False) and hasattr(self, "preset_combo"):
+            name = self.preset_combo.currentText()
+            cur = self.params_text.toPlainText().strip()
+            if name in self.presets and cur != (self.presets[name].get("params") or "").strip():
+                self._clear_preset_selection(
+                    tooltip="Custom parameters (edited from a preset). Pick a preset again to restore it.")
+        self._update_preview()
+
+    def _reset_to_engine_defaults(self) -> None:
+        eng = self._current_engine()
+        self._clear_preset_selection()
+        self._set_params_text(eng["default_params"])
+        self._log(f"Parameters reset to {eng['label']} defaults")
+        try:
+            self._persist_ui_state()
+        except Exception:
+            pass
+
+    def _show_doctor_dialog(self):
+        """Visible doctor: health report without starting a model."""
+        dlg = QDialog(self)
+        dlg.setWindowTitle("EngineBay Doctor — health report")
+        dlg.resize(820, 560)
+        lay = QVBoxLayout(dlg)
+        lay.setContentsMargins(10, 8, 10, 10)
+        lay.setSpacing(6)
+        info = QLabel("Checks config, engines and DLLs, live VRAM, client configs, presets and disk. "
+                      "Read-only: no model is started.")
+        info.setObjectName("hintLabel")
+        info.setWordWrap(True)
+        lay.addWidget(info)
+        txt = QPlainTextEdit()
+        txt.setObjectName("commandView")
+        txt.setReadOnly(True)
+        txt.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
+        lay.addWidget(txt, 1)
+        row = QHBoxLayout()
+        row.addStretch()
+        run_btn = QPushButton("Run again")
+        run_btn.setObjectName("browseBtn")
+        close_btn = QPushButton("Close")
+        close_btn.clicked.connect(dlg.accept)
+        row.addWidget(run_btn)
+        row.addWidget(close_btn)
+        lay.addLayout(row)
+
+        def run_checks():
+            run_btn.setEnabled(False)
+            txt.setPlainText("Running checks…")
+            QApplication.processEvents()
+            try:
+                doctor_py = Path(__file__).resolve().parent / "scripts" / "doctor.py"
+                cp = subprocess.run(
+                    [sys.executable, str(doctor_py)],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace",
+                    timeout=90, creationflags=subprocess.CREATE_NO_WINDOW,
+                    env=dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1"),
+                )
+                out = (cp.stdout or "") + (cp.stderr or "")
+                if not out.strip():
+                    out = f"doctor exited with code {cp.returncode} and produced no output"
+            except Exception as e:
+                out = f"Doctor failed: {type(e).__name__}: {e}"
+            txt.setPlainText(out.strip())
+            run_btn.setEnabled(True)
+
+        run_btn.clicked.connect(run_checks)
+        run_checks()
+        dlg.exec()
+
+    def _launch_command_text(self) -> str:
+        return getattr(self, "_command_text", "")
+
+    def _show_launch_command_dialog(self):
+        """Full launch command in a resizable, wrapped, read-only dialog with Copy."""
+        self._update_preview()
+        cmd = self._launch_command_text()
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Launch command")
+        dlg.resize(860, 280)
+        lay = QVBoxLayout(dlg)
+        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setSpacing(10)
+        info = QLabel("Complete command for the current engine, model and settings (API keys redacted).")
+        info.setObjectName("hintLabel")
+        info.setWordWrap(True)
+        lay.addWidget(info)
+        txt = QPlainTextEdit()
+        txt.setObjectName("commandView")
+        txt.setReadOnly(True)
+        txt.setPlainText(cmd)
+        txt.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
+        txt.setMinimumHeight(150)
+        lay.addWidget(txt, 1)
+        row = QHBoxLayout()
+        row.addStretch()
+        copy_btn = QPushButton("Copy")
+        copy_btn.setObjectName("browseBtn")
+        def do_copy():
+            QApplication.clipboard().setText(cmd)
+            copy_btn.setText("Copied ✓")
+        copy_btn.clicked.connect(do_copy)
+        row.addWidget(copy_btn)
+        close_btn = QPushButton("Close")
+        close_btn.clicked.connect(dlg.accept)
+        row.addWidget(close_btn)
+        lay.addLayout(row)
+        dlg.exec()
+
+    def _apply_plan_style(self, color: str) -> None:
+        palettes = {
+            "#3fb950": ("#ecfdf5", "#065f46", "#a7f3d0"),
+            "#d29922": ("#fffbeb", "#92400e", "#fde68a"),
+            "#f85149": ("#fef2f2", "#991b1b", "#fecaca"),
+        }
+        bg, fg, border = palettes.get(color, ("#f3f4f6", "#374151", "#e5e7eb"))
+        self.plan_label.setStyleSheet(
+            f"color: {fg}; background-color: {bg}; border: 1px solid {border}; "
+            f"border-radius: 6px; padding: 8px 10px; font-size: 9.5pt;")
+
     def _refresh_versions_list(self):
         self.versions_list.clear()
         active = self.bin_entry.text().strip() if hasattr(self, 'bin_entry') else None
@@ -2261,33 +2727,44 @@ class LLMLauncher(QMainWindow):
             eng["versions_dir"], active, eng.get("exe_name", "llama-server.exe"))
         if not self.installed_versions:
             self.versions_list.addItem("  (no installed versions)")
+            self._sync_version_buttons()
+            self._sync_decensor_controls()
             return
         for v in self.installed_versions:
-            marker = "\u25cf " if v["active"] else "  "
-            status = "\u2713" if v["path"] else "\u2717 no exe"
-            self.versions_list.addItem(f"{marker}{v['name']}  [{status}]")
+            marker = "● " if v["active"] else "  "
+            status = "✓" if v["path"] else "✗ no exe"
+            fw = "  · freeweights ⚠" if v.get("freeweights") else ""
+            self.versions_list.addItem(f"{marker}{v['name']}  [{status}]{fw}")
+        active_row = next((i for i, v in enumerate(self.installed_versions) if v.get("active")), 0)
+        self.versions_list.setCurrentRow(active_row)
+        self._sync_version_buttons()
+        self._sync_decensor_controls()
 
     def _on_engine_changed(self):
         eng = self._current_engine()
         self._log(f"Engine: {eng['label']} — versions: {eng['versions_dir']}")
         # Load the new engine's default params: previous params are engine-specific and may
         # contain unsupported flags (e.g. beellama's kvarn5, --kv-unified).
-        self.params_text.setPlainText(eng["default_params"])
-        self._refresh_versions_list()
+        had_preset = hasattr(self, "preset_combo") and self.preset_combo.currentIndex() > 0
+        self._set_params_text(eng["default_params"])
+        # The preset combo must not keep showing a preset whose params were just replaced
+        # by engine defaults (measured bug 2026-12-20: after switching to ese.cpp the combo
+        # still displayed "Muse Glimmer 1.5 30B (ESE)" while the launch used generic defaults,
+        # which then failed to allocate compute buffers for Muse).
+        if had_preset:
+            self._clear_preset_selection()
+            self._log("Preset selection cleared (engine changed) - select a preset for this engine if needed")
         # The binary field must follow the engine too. Without this, seppia's command line
         # ran the previous engine's llama-server.exe ("invalid argument: serve"), the server
         # never started, and the advertised port showed nothing but an error in a browser.
-        current = self.bin_entry.text().strip() if hasattr(self, "bin_entry") else ""
-        if not binary_belongs_to_engine(current, self._current_engine_id()):
-            fixed = self._newest_engine_binary(eng)
-            if fixed:
-                self.bin_entry.setText(fixed)
-                self._log(f"Binary switched to {fixed}")
-            elif hasattr(self, "bin_entry"):
-                self.bin_entry.setText("")
-                self._log(f"{eng['label']}: no installed version yet — download or build one")
-        # Persist engine selection so it survives restarts
-        save_config({**self.cfg, "engine_id": self._current_engine_id()})
+        if not self._ensure_engine_binary():
+            self._log(f"{eng['label']}: no installed version yet - download or build one")
+        self._refresh_versions_list()  # after the binary switch, so the active marker is right
+        # Persist engine + its defaults together so a restart cannot pair a new engine with old params.
+        try:
+            self._persist_ui_state()
+        except Exception:
+            pass
 
     def _newest_engine_binary(self, eng: dict) -> str | None:
         """Newest installed executable of this engine, or None when nothing is installed."""
@@ -2297,6 +2774,31 @@ class LLMLauncher(QMainWindow):
             if v.get("path"):
                 return v["path"]
         return None
+
+    def _ensure_engine_binary(self) -> bool:
+        """Make the binary field agree with the selected engine.
+
+        An EMPTY field is not a valid selection: binary_belongs_to_engine('') is
+        deliberately permissive for callers without context, which used to leave
+        first-run/preset selections with no executable at all.
+        """
+        eng = self._current_engine()
+        eid = self._current_engine_id()
+        current = self.bin_entry.text().strip() if hasattr(self, "bin_entry") else ""
+        if current and binary_belongs_to_engine(current, eid):
+            return True
+        fixed = self._newest_engine_binary(eng)
+        if fixed:
+            if current != fixed:
+                self.bin_entry.setText(fixed)
+                self._log(f"Binary switched to {fixed}")
+            return True
+        if current and hasattr(self, "bin_entry"):
+            self.bin_entry.setText("")
+        return False
+
+    def _download_version(self):
+        self._check_updates()
 
     def _check_updates(self):
         eng = self._current_engine()
@@ -2333,6 +2835,10 @@ class LLMLauncher(QMainWindow):
         self._log(f"Checking {eng['repo']}...")
         self.dl_progress_label.setText("loading...")
         QApplication.processEvents()
+        # Update checks always include pre-release/nightly builds. The old "Show preview"
+        # filter hid every usable llama.cpp/beellama/seppia build (nightlies are prerelease,
+        # and the API slice is only the latest 10 releases), so it was removed 2026-12-20;
+        # pre-release entries are labelled in the list instead.
 
         def worker():
             try:
@@ -2341,13 +2847,11 @@ class LLMLauncher(QMainWindow):
                     releases = json.loads(resp.read())
 
                 installed_names = [v["name"] for v in self.installed_versions]
-                show_preview = self.preview_cb.isChecked() if hasattr(self, "preview_cb") else False
                 needs_cudart = eng.get("needs_cudart", True)
+                prerelease_by_tag = {rel["tag_name"]: bool(rel.get("prerelease")) for rel in releases}
                 groups = defaultdict(dict)
                 for r in releases[:10]:
                     if r.get("draft"):
-                        continue
-                    if r.get("prerelease") and not show_preview:
                         continue
                     tag = r["tag_name"]
                     for a in r.get("assets", []):
@@ -2378,6 +2882,7 @@ class LLMLauncher(QMainWindow):
                         "total_size": total_size,
                         "total_mb": total_size / 1024 / 1024,
                         "installed": tag in installed_names,
+                        "prerelease": prerelease_by_tag.get(tag, False),
                     })
 
                 self._set_progress_signal.emit("")
@@ -2433,6 +2938,8 @@ class LLMLauncher(QMainWindow):
         for v in available:
             marker = "\u25cf" if v["installed"] else " "
             line = f"{marker} {v['tag']:<10} {v['cuda']:<12} {v['total_mb']:.0f} MB"
+            if v.get("prerelease"):
+                line += "   [pre-release]"
             list_widget.addItem(line)
         layout.addWidget(list_widget, 1)
 
@@ -2464,9 +2971,6 @@ class LLMLauncher(QMainWindow):
         layout.addWidget(download_btn)
 
         self._updates_dialog.show()
-
-    def _download_version(self):
-        self._check_updates()
 
     def _download_paired(self, tag: str, cuda: str, cudart_url: str, llama_url: str | None,
                          engine_id: str | None = None):
@@ -2575,17 +3079,16 @@ class LLMLauncher(QMainWindow):
             return
         v = self.installed_versions[row]
         if not v["path"]:
-            QMessageBox.warning(self, "Error", f"llama-server.exe not found in {v['name']}")
+            QMessageBox.warning(self, "Error", f"No executable found in {v['name']}")
             return
         self.bin_entry.setText(v["path"])
         self._log(f"Active version: {v['name']}")
         self._refresh_versions_list()
-        # Persist engine + binary so the choice survives restarts
-        save_config({
-            **self.cfg,
-            "engine_id": self._current_engine_id(),
-            "binary": v["path"],
-        })
+        self._update_preview()
+        try:
+            self._persist_ui_state()
+        except Exception:
+            pass
 
     def _delete_version(self):
         row = self.versions_list.currentRow()
@@ -2629,7 +3132,12 @@ class LLMLauncher(QMainWindow):
             QMessageBox.warning(self, "Error", f"File not found:\n{model}")
             return
         if not Path(binary).exists():
-            QMessageBox.warning(self, "Error", f"llama-server not found:\n{binary}")
+            QMessageBox.warning(self, "Error", f"Engine executable not found:\n{binary}")
+            return
+        if not port.isdigit() or not (1 <= int(port) <= 65535):
+            self._log(f"Launch refused: port {port!r} is not an integer 1-65535")
+            QMessageBox.warning(self, "Invalid port",
+                                f"Port must be an integer between 1 and 65535 (got {port!r}).")
             return
 
         # F9: loopback needs nothing; an exposed bind without a key is refused.
@@ -2703,7 +3211,25 @@ class LLMLauncher(QMainWindow):
             QMessageBox.warning(self, "Unsupported GGUF layout", layout_problem)
             return
 
-        vram_state, params = self._vram_guard(model, binary, params, host, port)
+        # Decensor is an explicit runtime condition, not a preset parameter. The
+        # checkbox is hidden unless the active llama.cpp binary supports --decensor;
+        # a stale/mismatched state is refused rather than silently dropping the flag.
+        decensor_on = bool(getattr(self, "decensor_cb", None) is not None
+                           and self.decensor_cb.isChecked())
+        decensor_strength = None
+        if decensor_on:
+            if not self._decensor_supported_now():
+                self._log("Launch refused: decensor requested but the active binary lacks --decensor")
+                QMessageBox.warning(
+                    self, "Decensor unsupported",
+                    "Decensor is checked, but the active llama.cpp binary is not a "
+                    "freeweights-patched build.\n\nPick a marked version or uncheck Decensor.")
+                return
+            decensor_strength = clamp_decensor_strength(self.decensor_spin.value())
+
+        vram_state, params = self._vram_guard(
+            model, binary, params, host, port,
+            extra_mb=DECENSOR_VRAM_ALLOWANCE_MB if decensor_on else 0)
         if vram_state == "abort":
             self._log("Launch cancelled (VRAM guard)")
             return
@@ -2713,8 +3239,10 @@ class LLMLauncher(QMainWindow):
         self._launch_model, self._launch_params = model, params
         self._warmup_done = False
         self._launch_engine = self._current_engine_id()
+        self._launch_host, self._launch_port = host, port
         self._server_ready = False
         self.vram_baseline_mb = None
+        self._launch_decensor = None
         if diag is not None:
             try:
                 self.vram_baseline_mb = diag.vram_snapshot().get("used_mb")
@@ -2728,29 +3256,39 @@ class LLMLauncher(QMainWindow):
             builder = ENGINES.get(self._current_engine_id(), {}).get("build_argv") or default_engine_argv
             suffix = api_key_suffix(params, host, api_key)
             launch_params = f"{params.rstrip()} {suffix}".strip() if suffix else params
+            if decensor_on and not params_has_decensor_flag(params):
+                launch_params = (launch_params +
+                                 f" --decensor --decensor-strength {decensor_strength:g}").strip()
             if suffix:
                 self._log("Host policy: api_key passed to the engine - clients must send it too")
             argv = builder(binary, model, launch_params, host, port)
             self._log(f"Launching: {' '.join(redact_argv(argv))}")
+            if decensor_on:
+                self._log(
+                    f"Decensor: ON strength {decensor_strength:.2f} "
+                    f"(freeweights experimental; reduces refusals; tools risk)")
+            elif params_has_decensor_flag(params):
+                self._log("Decensor: manual flag present in params; runtime follows those parameters")
+            else:
+                self._log("Decensor: OFF")
             self.process = subprocess.Popen(
                 argv,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 creationflags=subprocess.CREATE_NEW_PROCESS_GROUP
                            | subprocess.CREATE_NO_WINDOW
             )
+            if decensor_on:
+                self._launch_decensor = (True, float(decensor_strength))
+            self._update_decensor_badge()
         except Exception as e:
             self._log(f"Launch error: {e}")
             return
 
-        # Merge into the existing config, never replace it: model_root and the
-        # library cache live in the same file and must survive every launch.
-        save_config({
-            **self.cfg,
-            "model": model, "binary": binary, "host": host, "port": port,
-            "params": params, "engine_id": self._current_engine_id(),
-            "warmup_on": self.warm_cb.isChecked() if hasattr(self, "warm_cb") else False,
-            "warmup_text": self.warm_entry.text().strip() if hasattr(self, "warm_entry") else "",
-        })
+        # Merge current UI state onto a fresh config read (model_root/library cache survive).
+        try:
+            self._persist_ui_state(model=model, binary=binary, host=host, port=port, params=params)
+        except Exception as e:
+            self._log(f"Config save warning: {type(e).__name__}: {e}")
         save_history(model, self.history)
         self._pool_register_self(model, params, host, port)
 
@@ -2772,11 +3310,17 @@ class LLMLauncher(QMainWindow):
         model+engine+ctx; else a labelled estimate (weights file + buffer)."""
         recs = load_vram_records()
         rec = recs.get(vram_need_key(model, engine_id, params))
-        if rec and rec.get("mb"):
+        # A record made with DIFFERENT launch params (e.g. the old 401 MiB-compute
+        # Muse preset) is not a measurement of the current config. Using it as a
+        # blocking "measured" need for a lighter preset caused a false red VRAM
+        # dialog before launch. Treat stale-param records as an unmeasured estimate
+        # (warn + start); a matching launch overwrites the record with a real one.
+        rec_params = (rec or {}).get("params") if isinstance(rec, dict) else None
+        if rec and rec.get("mb") and (rec_params is None or rec_params.strip() == (params or "").strip()):
             return int(rec["mb"]), True
         return estimate_need_mb(model), False
 
-    def _vram_guard(self, model, binary, params, host, port) -> tuple[str, str]:
+    def _vram_guard(self, model, binary, params, host, port, extra_mb: int = 0) -> tuple[str, str]:
         """Returns (state, params): state 'ok' | 'abort'.
 
         🟢 free ≥ need + reserve        → silent ok
@@ -2807,6 +3351,10 @@ class LLMLauncher(QMainWindow):
         need_mb, measured = self._vram_need_mb(model, self._current_engine_id(), params)
         if not need_mb:
             return "ok", params
+        # Decensor adds a small runtime/graph overhead (measured smoke: ~0-10 MiB;
+        # upstream claims up to 20 MiB). Keep a conservative allowance without
+        # changing the params-keyed VRAM record itself.
+        need_mb += max(0, int(extra_mb or 0))
         # F5: if the pool holds older servers and free VRAM is short, offer to evict the oldest
         # before refusing/whining. An accepted eviction re-measures `free_mb` below.
         if free_mb < need_mb + POOL_EVICT_MARGIN_MB:
@@ -3064,6 +3612,7 @@ class LLMLauncher(QMainWindow):
         """Model finished loading: mark ready, record the real VRAM footprint
         (system-wide usage delta between pre-launch and post-load PDH snaps)."""
         self._server_ready = True
+        self._update_plan_summary()
         if diag is None or self.vram_baseline_mb is None:
             return
         try:
@@ -3103,82 +3652,103 @@ class LLMLauncher(QMainWindow):
                 or bool(re.search(r"\blisten\s+http", l)))
 
     def _stop_server(self):
-        """Kill ONLY the process this launcher started (by PID tree).
+        """Stop ONLY the child this launcher started, without blocking the GUI.
 
-        Deliberately does NOT blanket-kill `llama-server.exe` by image name:
-        the user may run several servers at once (e.g. port 8080 + 8888 from
-        separate launchers), and killing by name would take down servers this
-        instance does not own.
-
-        taskkill is retried because on a busy model it can transiently fail
-        with access-denied / "process not found"; we also poll the Popen
-        handle to confirm the process actually exited before declaring stop.
+        Termination (optional drain + taskkill / direct kill fallback) runs in a
+        daemon worker. The output-reader thread emits _on_exit_signal when the
+        process dies; _on_process_exit then restores buttons/status/log. The old
+        synchronous version slept and ran taskkill on the GUI thread, freezing
+        the window for seconds (worse on ESE/seppia where the busy flag never
+        cleared, so every Stop hit the full 20 s drain timeout).
         """
         proc = self.process
         self._pool_unregister_self()
-        if proc and proc.pid:
-            # Drain first (up to 20 s): killing a server mid-prefill has faulted
-            # GPU drivers. We cannot abort a request we did not proxy, so wait for
-            # the slot to be released, then stop.
-            if self._server_busy:
-                self._log("Draining: a request is in flight, waiting up to 20 s...")
-                deadline = time.time() + 20
-                while time.time() < deadline and self._server_busy:
-                    try:
-                        if proc.poll() is not None:
-                            break
-                    except Exception:
-                        break
-                    time.sleep(0.25)
-                if self._server_busy:
-                    self._log("Drain timed out - stopping anyway")
-            for _ in range(5):
-                try:
-                    # No pipes here: capturing a child's output fails with EPERM under the
-                    # sandbox (and buys nothing - only the return code matters, locale-safe).
-                    r = subprocess.run(
-                        f"taskkill /F /T /PID {proc.pid}",
-                        shell=True, stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL, timeout=5,
-                    )
-                except Exception:
-                    break  # taskkill itself failed (timeout etc.) — fall through to the kill
-                if r.returncode == 0:  # success, or the PID was already gone
-                    break
-                try:
-                    proc.poll()
-                    if proc.returncode is not None:
-                        break
-                except Exception:
-                    pass
-                time.sleep(0.5)
-            try:
-                if proc.poll() is None:
-                    # taskkill could not run (sandbox policy, missing tool): stop our own child
-                    # rather than leave a 15 GB server alive as "stopped".
-                    proc.kill()
-                    proc.wait(timeout=10)
-                    self._log("Stop: taskkill unavailable - terminated the launcher's own process")
-            except Exception:
-                pass
+        if proc and proc.pid and proc.poll() is None:
+            if getattr(self, "_stopping", False):
+                return
+            self._stopping = True
+            self.stop_btn.setEnabled(False)
+            self._set_status("stopping")
+            self._log("Stopping server…")
+            threading.Thread(target=self._terminate_process, args=(proc,), daemon=True).start()
+            return
+        # Already exited / never started: finalize immediately (idempotent).
+        self._stopping = False
+        self._server_busy = False
         self.process = None
+        self._launch_decensor = None
+        self._update_decensor_badge()
         self.start_btn.setEnabled(True)
         self.stop_btn.setEnabled(False)
         self._set_status("offline")
-        self._log("Server stopped")
+        self._set_health_monitoring(False)
+        if proc is not None:
+            self._log("Server stopped")
         if self.log_file:
-            self.log_file.close()
+            try:
+                self.log_file.close()
+            except Exception:
+                pass
             self.log_file = None
 
-    def closeEvent(self, event):
-        """Kill the llama-server process tree when the window closes.
+    def _terminate_process(self, proc):
+        """Worker-thread termination: drain if busy, taskkill, then direct kill."""
+        if getattr(self, "_server_busy", False):
+            self._log_signal.emit("Draining: a request is in flight, waiting up to 20 s...")
+            deadline = time.time() + 20
+            while time.time() < deadline and self._server_busy and proc.poll() is None:
+                time.sleep(0.25)
+            if self._server_busy and proc.poll() is None:
+                self._log_signal.emit("Drain timed out - stopping anyway")
+        if proc.poll() is None:
+            killed = False
+            try:
+                r = subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    timeout=4, creationflags=subprocess.CREATE_NO_WINDOW,
+                )
+                killed = (r.returncode == 0)
+            except Exception:
+                killed = False
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                try:
+                    proc.wait(timeout=8)
+                except Exception:
+                    pass
+                if proc.poll() is None:
+                    self._log_signal.emit("Stop: process did not exit after terminate/kill")
+                elif not killed:
+                    self._log_signal.emit("Stop: terminated the launcher's own process")
+            else:
+                try:
+                    proc.wait(timeout=2)
+                except Exception:
+                    pass
 
-        Without this override PyQt6 only exits the GUI process on window
-        close; the subprocess.Popen child (llama-server.exe) would keep
-        running, holding VRAM/RAM and auto-reloading the model on later
-        requests. _stop_server() taskkill /F /T the whole tree.
+    def closeEvent(self, event):
+        """Persist current selections and stop this launcher's child directly.
+
+        Closing should not wait for a drain or a background Stop worker. The
+        kill-on-close job object also reaps any child if the launcher exits.
         """
-        self._stop_server()
+        try:
+            self._persist_ui_state()
+        except Exception:
+            pass
+        proc = self.process
+        self._pool_unregister_self()
+        if proc and proc.pid and proc.poll() is None:
+            try:
+                proc.kill()
+                proc.wait(timeout=5)
+            except Exception:
+                pass
+        self.process = None
         event.accept()
 
     def _toggle_log_save(self, state):
@@ -3190,12 +3760,14 @@ class LLMLauncher(QMainWindow):
             # Line-buffered so output survives crashes without explicit flush
             self.log_file = open(log_path, "a", encoding="utf-8", buffering=1)
             self._log(f"Log saving: {log_path}")
-            save_config({**self.cfg, "log_save": True})
         else:
             if self.log_file:
                 self.log_file.close()
                 self.log_file = None
-            save_config({**self.cfg, "log_save": False})
+        try:
+            self._persist_ui_state()
+        except Exception:
+            pass
 
     def _read_output(self):
         if not self.process or not self.process.stdout:
@@ -3206,13 +3778,16 @@ class LLMLauncher(QMainWindow):
                 text = line.decode("utf-8", errors="replace").rstrip()
                 if text:
                     self._log_signal.emit(text)
-                    # Track whether a request is in flight, so Stop can drain
-                    # instead of force-killing mid-batch (a forced stop during a
-                    # long prefill has faulted GPU drivers - inference-
-                    # optimisation skill, references/gotchas.md).
-                    if "prompt processing" in text or "processing task" in text:
+                    # Track whether a request is in flight, so Stop can drain instead of
+                    # force-killing mid-batch. Markers cover llama.cpp/ESE ("slot is
+                    # processing task" ... "slot released"/"all slots are idle") and
+                    # seppia ("start id=..." ... "request id=... reuse=...").
+                    low = text.lower()
+                    if "prompt processing" in low or "processing task" in low or " start id=" in low:
                         self._server_busy = True
-                    elif "release:" in text or "stop processing" in text:
+                    elif any(k in low for k in ("release:", "stop processing", "slot released",
+                                                "slots are idle", "all slots are idle")) \
+                            or ("request id=" in low and "reuse=" in low):
                         self._server_busy = False
                     if (not vram_fired and self._launch_model
                             and self._is_model_loaded_line(text)):
@@ -3227,13 +3802,26 @@ class LLMLauncher(QMainWindow):
             self._on_exit_signal.emit()
 
     def _on_process_exit(self):
+        was_stopping = bool(getattr(self, "_stopping", False))
         exited_before_ready = bool(self._launch_model and not self._server_ready)
+        self._stopping = False
+        self._server_busy = False
         self._pool_unregister_self()
         self.process = None
+        self._launch_decensor = None
+        self._update_decensor_badge()
         self.start_btn.setEnabled(True)
         self.stop_btn.setEnabled(False)
         self._set_status("offline")
         self._set_health_monitoring(False)
+        if was_stopping:
+            self._log("Server stopped")
+            if self.log_file:
+                try:
+                    self.log_file.close()
+                except Exception:
+                    pass
+                self.log_file = None
 
         # Early death with no "model loaded": typical 0xC0000135 (missing
         # DLL) — silent, no stdout. Run the PE import-table walk and name
@@ -3249,6 +3837,7 @@ class LLMLauncher(QMainWindow):
                     self._log_signal.emit(f"⚠ {msg}")
             threading.Thread(target=dll_hint, daemon=True).start()
         self._server_ready = False
+        self._update_plan_summary()
 
     # ── Health monitor ──────────────────────────────────────────────
 
@@ -3298,9 +3887,9 @@ class LLMLauncher(QMainWindow):
     def _save_warmup_cfg(self, *_):
         """Keep the checkbox and prefix text in the launcher config immediately."""
         try:
-            self.cfg["warmup_on"] = self.warm_cb.isChecked()
-            self.cfg["warmup_text"] = self.warm_entry.text().strip()
-            save_config(self.cfg)
+            if hasattr(self, "warm_entry"):
+                self.warm_entry.setEnabled(self.warm_cb.isChecked())
+            self._persist_ui_state()
         except Exception:  # noqa: BLE001 - a config write must never break the UI
             pass
 
@@ -3331,14 +3920,17 @@ class LLMLauncher(QMainWindow):
 
     def _set_status(self, state: str):
         if state == "online":
-            self.status_label.setText(" \u25cf Online ")
+            self.status_label.setText(" ● Online ")
             self.status_label.setStyleSheet("color: #3fb950; font-weight: bold; font-size: 10pt;")
             self._maybe_warmup()
         elif state == "loading":
-            self.status_label.setText(" \u25cf Loading... ")
+            self.status_label.setText(" ● Loading... ")
+            self.status_label.setStyleSheet("color: #d29922; font-weight: bold; font-size: 10pt;")
+        elif state == "stopping":
+            self.status_label.setText(" ● Stopping… ")
             self.status_label.setStyleSheet("color: #d29922; font-weight: bold; font-size: 10pt;")
         else:
-            self.status_label.setText(" \u25cf Offline ")
+            self.status_label.setText(" ● Offline ")
             self.status_label.setStyleSheet("color: #888; font-weight: bold; font-size: 10pt;")
 
     def _log(self, text: str):
@@ -3359,16 +3951,31 @@ class LLMLauncher(QMainWindow):
             cursor.removeSelectedText()
 
     def _on_port_changed(self):
-        """Port field commit (editingFinished): preview + client sync."""
+        """Port field commit (editingFinished): validate, preview, sync clients, persist."""
+        port = self.port_entry.text().strip()
+        if not port.isdigit() or not (1 <= int(port) <= 65535):
+            self._log(f"Port {port!r} is not a valid port — client configs not touched")
+            self._update_preview()
+            return
         self._update_preview()
         self._sync_client_ports()
+        try:
+            self._persist_ui_state()
+        except Exception:
+            pass
+
+    def _on_host_changed(self):
+        """Host commit: preview, client sync (Hermes + DSH), persist."""
+        self._update_preview()
+        self._sync_client_ports()
+        try:
+            self._persist_ui_state()
+        except Exception:
+            pass
 
     def _sync_client_ports(self):
-        """Push a validated, committed port into the client configs.
-
-        Called on port commit and after a preset applies host/port — never on
-        every keystroke, and never with an invalid value (Audit.md F-02).
-        """
+        """Push a validated host:port into client configs (port commit / preset only)."""
+        host = self.host_entry.text().strip() or HOST
         port = self.port_entry.text().strip()
         if not port.isdigit() or not (1 <= int(port) <= 65535):
             self._log(f"Port {port!r} is not a valid port — client configs not touched")
@@ -3376,16 +3983,15 @@ class LLMLauncher(QMainWindow):
         if HERMES_CONFIG:
             try:
                 content = HERMES_CONFIG.read_text(encoding="utf-8")
-                new_content = re.sub(
-                    r'(local-llama:.*?base_url:\s+)http://([^:]+):\d+',
-                    f'\\1http://\\2:{port}',
-                    content,
-                    flags=re.DOTALL
-                )
-                if new_content != content:
+                new_base = f"http://{host}:{port}"
+                new_content, n = re.subn(
+                    r'(local-llama:.*?base_url:\s+)http://[^:\s]+:\d+',
+                    lambda m: m.group(1) + new_base,
+                    content, count=1, flags=re.DOTALL)
+                if n and new_content != content:
                     backup = _backup_user_file(HERMES_CONFIG)
                     HERMES_CONFIG.write_text(new_content, encoding="utf-8")
-                    self._log(f"Hermes: port -> {port}"
+                    self._log(f"Hermes: base_url -> {new_base}"
                               + (f" (backup {backup.name})" if backup else ""))
             except Exception as e:
                 self._log(f"Cannot update {HERMES_CONFIG}: {e}")
@@ -3403,12 +4009,139 @@ class LLMLauncher(QMainWindow):
         if model:
             name = Path(model).name
             cmd = f'"{binary}" -m "{name}" --host {host} --port {port} {resolve_param_paths(params)}'
+            if (hasattr(self, "decensor_cb") and self.decensor_cb.isChecked()
+                    and not params_has_decensor_flag(params) and self._decensor_supported_now()):
+                cmd += (f" --decensor --decensor-strength "
+                        f"{clamp_decensor_strength(self.decensor_spin.value()):g}")
             self.preview_label.setText(cmd)
         else:
             self.preview_label.setText("(select a model)")
 
+    def _update_plan_summary(self):
+        """One plain-language line tying model + preset + engine + server together."""
+        if not hasattr(self, "plan_label"):
+            return
+        model = self.model_entry.text().strip()
+        binary = self.bin_entry.text().strip()
+        eng = self._current_engine()
+        short = eng["label"].split(" (")[0]
+        preset = self.preset_combo.currentText() if hasattr(self, "preset_combo") else ""
+        host = self.host_entry.text().strip() or HOST
+        port = self.port_entry.text().strip() or PORT
+        p = self.presets.get(preset) or {}
+        pr = f"preset “{preset}”" if p and preset != "(none)" else "custom parameters"
+        running_model = getattr(self, "_launch_model", None) if getattr(self, "process", None) is not None else None
+        if running_model:
+            active_short = ENGINES.get(getattr(self, "_launch_engine", "") or "", {}).get("label", "engine").split(" (")[0]
+            if getattr(self, "_stopping", False):
+                self.plan_label.setText(f"Stopping server ({os.path.basename(running_model)})… the window stays responsive while it exits.")
+                self._apply_plan_style("#d29922")
+                return
+            ready = bool(getattr(self, "_server_ready", False))
+            txt = (f"Server active: {os.path.basename(running_model)} · {active_short} · "
+                   f"{getattr(self, '_launch_host', host)}:{getattr(self, '_launch_port', port)} — "
+                   f"press Stop before changing the configuration.")
+            self.plan_label.setText(txt)
+            self._apply_plan_style("#3fb950" if ready else "#d29922")
+            return
+        if not model:
+            txt = "Next: choose a model (Browse… or Library…), then pick a preset and press Start."
+            color = "#d29922"
+        elif not Path(model).is_file():
+            txt = f"Model file not found: {model}"
+            color = "#f85149"
+        elif not port.isdigit() or not (1 <= int(port) <= 65535):
+            txt = f"Port {port!r} is not valid (use 1-65535); fix it in Launch settings before Start."
+            color = "#f85149"
+        elif not binary or not Path(binary).exists():
+            txt = (f"{os.path.basename(model)} · {short}: no executable installed yet — "
+                   f"open Versions & updates in section 2 to install or pick a version.")
+            color = "#d29922"
+        else:
+            problem = host_policy_problem(host, str(self.cfg.get("api_key") or "").strip())
+            if problem:
+                txt = f"Host {host} will be refused: {problem}"
+                color = "#f85149"
+            else:
+                hint = p.get("model_hint") or ""
+                norm = lambda s: re.sub(r"[^a-z0-9]+", "", str(s).lower())
+                mismatch = bool(hint and model and norm(hint) not in norm(os.path.basename(model)))
+                if mismatch:
+                    txt = (f"Check pairing: {os.path.basename(model)} does not look like the family this preset "
+                           f"is tuned for ({hint}). Engine {short}, {pr}, {host}:{port} — launch will still be attempted.")
+                    color = "#d29922"
+                else:
+                    txt = f"Ready: {os.path.basename(model)}  ·  {short}  ·  {pr}  ·  {host}:{port}"
+                    color = "#3fb950"
+        self.plan_label.setText(txt)
+        self._apply_plan_style(color)
+
+    def _update_plan_summary(self):
+        """One plain-language line tying model + preset + engine + server together."""
+        if not hasattr(self, "plan_label"):
+            return
+        model = self.model_entry.text().strip()
+        binary = self.bin_entry.text().strip()
+        eng = self._current_engine()
+        short = eng["label"].split(" (")[0]
+        preset = self.preset_combo.currentText() if hasattr(self, "preset_combo") else ""
+        host = self.host_entry.text().strip() or HOST
+        port = self.port_entry.text().strip() or PORT
+        p = self.presets.get(preset) or {}
+        pr = f"preset “{preset}”" if p and preset != "(none)" else "custom parameters"
+        running_model = getattr(self, "_launch_model", None) if getattr(self, "process", None) is not None else None
+        if running_model:
+            active_short = ENGINES.get(getattr(self, "_launch_engine", "") or "", {}).get("label", "engine").split(" (")[0]
+            if getattr(self, "_stopping", False):
+                self.plan_label.setText(f"Stopping server ({os.path.basename(running_model)})… the window stays responsive while it exits.")
+                self.plan_label.setStyleSheet("color: #d29922;")
+                return
+            ready = bool(getattr(self, "_server_ready", False))
+            txt = (f"Server active: {os.path.basename(running_model)} · {active_short} · "
+                   f"{getattr(self, '_launch_host', host)}:{getattr(self, '_launch_port', port)} — "
+                   f"press Stop before changing the configuration.")
+            self.plan_label.setText(txt)
+            self.plan_label.setStyleSheet(f"color: {'#3fb950' if ready else '#d29922'};")
+            return
+        if not model:
+            txt = "Next: choose a model (Browse… or Library…), then pick a preset and press Start."
+            color = "#d29922"
+        elif not Path(model).is_file():
+            txt = f"Model file not found: {model}"
+            color = "#f85149"
+        elif not port.isdigit() or not (1 <= int(port) <= 65535):
+            txt = f"Port {port!r} is not valid (use 1-65535); fix it in section 5 before Start."
+            color = "#f85149"
+        elif not binary or not Path(binary).exists():
+            txt = (f"{os.path.basename(model)} · {short}: no executable installed yet — "
+                   f"use Check for updates… (or pick a version).")
+            color = "#d29922"
+        else:
+            problem = host_policy_problem(host, str(self.cfg.get("api_key") or "").strip())
+            if problem:
+                txt = f"Host {host} will be refused: {problem}"
+                color = "#f85149"
+            else:
+                hint = p.get("model_hint") or ""
+                norm = lambda s: re.sub(r"[^a-z0-9]+", "", str(s).lower())
+                mismatch = bool(hint and model and norm(hint) not in norm(os.path.basename(model)))
+                if mismatch:
+                    txt = (f"Check pairing: {os.path.basename(model)} does not look like the family this preset "
+                           f"is tuned for ({hint}). Engine {short}, {pr}, {host}:{port} — launch will still be attempted.")
+                    color = "#d29922"
+                else:
+                    txt = f"Ready: {os.path.basename(model)}  ·  {short}  ·  {pr}  ·  {host}:{port}"
+                    color = "#3fb950"
+        self.plan_label.setText(txt)
+        self.plan_label.setStyleSheet(f"color: {color};")
+
     def _load_saved_state(self):
         if self.cfg:
+            if hasattr(self, "decensor_spin"):
+                self.decensor_spin.blockSignals(True)
+                self.decensor_spin.setValue(clamp_decensor_strength(
+                    self.cfg.get("decensor_strength", DECENSOR_DEFAULT_STRENGTH)))
+                self.decensor_spin.blockSignals(False)
             # Restore fields BEFORE refreshing the versions list, so the
             # active-version marker uses the saved binary path.
             if "model" in self.cfg:
@@ -3420,7 +4153,7 @@ class LLMLauncher(QMainWindow):
             if "port" in self.cfg:
                 self.port_entry.setText(self.cfg["port"])
             if "params" in self.cfg:
-                self.params_text.setPlainText(self.cfg["params"])
+                self._set_params_text(self.cfg["params"])
 
             engine_id = self.cfg.get("engine_id") or self.cfg.get("engine")
             if engine_id:
@@ -3432,18 +4165,48 @@ class LLMLauncher(QMainWindow):
                     self.engine_combo.blockSignals(True)
                     self.engine_combo.setCurrentIndex(idx)
                     self.engine_combo.blockSignals(False)
-                    self._refresh_versions_list()
+        eng = self._current_engine()
+        # Keep binary and engine coherent: repair a missing or foreign saved path (also first run).
+        if not self._ensure_engine_binary():
+            self._log(f"{eng['label']}: no installed version yet - download or build one")
 
-            # Detect stale params written by a different engine and reset them
-            # to this engine's defaults, so an old preset doesn't crash launch.
-            saved_params = self.cfg.get("params", "")
-            if engine_id in ENGINES and saved_params:
-                eng = ENGINES[engine_id]
-                incompat = eng.get("incompatible_params")
-                if incompat and any(tok in saved_params for tok in incompat):
-                    self._log(f"Params from a different engine detected — "
-                              f"loading {eng['label']} defaults")
-                    self.params_text.setPlainText(eng["default_params"])
+        # Detect stale params written by a different engine and reset them
+        # to this engine's defaults, so an old preset doesn't crash launch.
+        saved_params = self.cfg.get("params", "") if self.cfg else ""
+        engine_id = (self.cfg.get("engine_id") or self.cfg.get("engine")) if self.cfg else None
+        if engine_id in ENGINES and saved_params:
+            eng = ENGINES[engine_id]
+            incompat = eng.get("incompatible_params")
+            if incompat and any(tok in saved_params for tok in incompat):
+                self._log(f"Params from a different engine detected - loading {eng['label']} defaults")
+                self._set_params_text(eng["default_params"])
+
+        # Restore the preset label only when saved params are still exactly that preset's.
+        saved_preset = self.cfg.get("preset") or "" if self.cfg else ""
+        p = self.presets.get(saved_preset) or {}
+        active_name = ""
+        cur_params = self.params_text.toPlainText().strip()
+        if (p and p.get("engine", self._current_engine_id()) == self._current_engine_id()
+                and (p.get("params") or "").strip() == cur_params):
+            active_name = saved_preset
+        else:
+            # Older configs did not store the preset name: recover the label by exact match.
+            for cand, cp in self.presets.items():
+                if cp.get("engine") == self._current_engine_id() and (cp.get("params") or "").strip() == cur_params:
+                    active_name = cand
+                    break
+        self.preset_combo.blockSignals(True)
+        if active_name:
+            self.preset_combo.setCurrentText(active_name)
+            self.preset_combo.setToolTip(self._preset_tooltip(active_name))
+        else:
+            self.preset_combo.setCurrentIndex(0)
+            self.preset_combo.setToolTip("")
+        self.preset_combo.blockSignals(False)
+        self._sync_preset_buttons()
+        self._refresh_versions_list()
+        self._update_preview()
+        self._sync_decensor_controls()
 
 
 def _install_excepthooks():

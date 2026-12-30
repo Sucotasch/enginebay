@@ -268,6 +268,12 @@ def summarize(checks: list[Check]) -> dict:
 
 
 def main() -> int:
+    # Keep cp1251 Windows pipes/consoles from crashing on non-encodable glyphs.
+    for _stream in (sys.stdout, sys.stderr):
+        try:
+            _stream.reconfigure(errors="replace")
+        except Exception:
+            pass
     ap = argparse.ArgumentParser(description="EngineBay health report")
     ap.add_argument("--releases", action="store_true", help="also ask GitHub for the latest release")
     ap.add_argument("--json", action="store_true", help="machine-readable output")
@@ -283,7 +289,7 @@ def main() -> int:
             sec = c.name.split(".", 1)[0]
             if sec != section:
                 section = sec
-                print(f"── {sec} " + "─" * (60 - len(sec)))
+                print(f"-- {sec} " + "-" * max(0, 60 - len(sec)))
             print(f"  [{c.status}] {c.name:26} {c.detail}")
         s = summarize(checks)
         print(f"\n  OK {s['counts'][OK]} | WARN {s['counts'][WARN]} | "

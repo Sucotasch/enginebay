@@ -1868,3 +1868,518 @@ still above ik_llama's 35.9 t/s @96K reference (ik_llama 96K leaves 39-193 MB an
   stays the qualified fallback). Preset count stays 22 (remove 1, add 1).
 - Why keep ik_llama installed: it is the known-good fallback on our Windows box; deleting it saves
   nothing (gitignored, already built) and ESE is still experimental/unqualified on Windows/sm_89.
+
+## 30. Launcher bug 2026-12-20: Muse Glimmer 1.5 launched with ESE generic defaults + red Library dot
+
+**Symptom:** user launches Muse Glimmer 1.5 in the launcher (engine ese.cpp, port 8080); it fails and
+Library shows the model red. Log `logs/llama_20261220_215659.log`: launching argv was ESE's generic
+`default_params` (no `-ot`, no `--swa-compress`, q4_0/q4_0 global KV, `--reasoning auto`), not the
+`Muse Glimmer 1.5 30B (ESE)` preset. Log tail: model tensors+cache `need 15300 MiB`, compute-available
+`14030 MiB`, reservation retries down to 1 token, `failed to allocate compute buffers`, server stopped.
+
+**Root causes (two separate bugs):**
+1. **Stale preset label on engine switch** (`_on_engine_changed`): switching the engine resets
+   `params_text` to `eng["default_params"]` but left `preset_combo` showing the previous preset name
+   (reproduced offscreen: select `Muse Glimmer 1.5 30B (ESE)`, switch to ese.cpp -> combo still says
+   Muse ESE, params are generic defaults; re-selecting the already-selected combo row fires no signal).
+   Fix: when the engine changes and the combo is not `(none)`, clear it with signals blocked, clear its
+   tooltip, and log "Preset selection cleared (engine changed)". User must explicitly pick a preset
+   for the new engine; the UI no longer lies.
+2. **ESE `default_params` were not safe for tight dense models like Muse** (my integration error):
+   no host-embedding offload / SWA compression. New defaults add `--cache-type-k-swa f16
+   --cache-type-v-swa f16 --swa-compress -ot "^token_embd\.weight=CPU"` (plus existing q4_0/q4_0
+   64K, b1024/ub256, `--no-mmproj-offload`). Verified with a real server launch on both Muse and Qwen
+   trellis: Muse health OK, free 348 MB, chat `READY`; Qwen trellis health OK, free 977 MB, chat `READY`.
+   ESE success logs `INFO [ main] model loaded`, which the launcher's `_is_model_loaded_line` already
+   detects; `_on_model_loaded` then writes the measured VRAM record.
+
+**Live state repaired + real launcher E2E:** `launcher_config.json` params switched to the
+`Muse Glimmer 1.5 30B (ESE)` preset (engine ese.cpp, 64K, q8_0 K/q4_0 V, f16 SWA + `--swa-compress`,
+`--spec-type ngram-mod`, `-ot token_embd=CPU`, low effort). Drove the real `LLMLauncher._start_server()`
+offscreen (client config paths neutralised, message boxes auto-answered): server healthy in ~5.4 s,
+`/health` 200, chat `READY` (24 completion tokens), no warning dialogs; launcher recorded
+`ese.cpp|Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf|c65536 -> mb 15060`; after `_stop_server` VRAM returned to
+15505 MB free. Library before the record: estimate `size 14959 + dense overhead 1227 = 16186 MB` vs
+ceiling `16063-600=15463` -> red. With the real measured record 15060 MB: fit class **yellow** (403 MB
+below the 512 MB green reserve) - red was the stale estimate; yellow is honest for the 64K ESE preset
+(headroom is ~400 MB). `test_launcher_smoke.py` now reports `dots: green=27 yellow=3 red=0` -> ALL OK.
+This record is machine-local (`vram_records.json`, gitignored); it reflects a real launch, not a
+hand-written number.
+
+**Code/test changes (uncommitted):** `launcher.py` (ESE default params + clear preset on engine switch),
+`scripts/test_preset_desc.py` (regression: stale preset cleared, ese.cpp defaults loaded, defaults
+contain `-ot` and `--swa-compress`), `scripts/test_engine_argv.py` (default-params flags). Re-ran:
+`py_compile`, `test_preset_desc.py`, `test_engine_argv.py`, `test_library_e2e.py`,
+`test_no_live_writes.py`, `test_launcher_smoke.py` - all green. The user should restart the launcher
+(the open window still holds old in-memory params) and reopen Library to see the updated record/dot.
+
+## 31. All-preset engine audit + "Show preview" checkbox removed (2026-12-20, after the Muse launcher bug)
+
+**Why audit:** the Muse failure (`REVIEW` §30) happened because presets and engines were paired only
+manually in the UI. The presets had no `engine` field; selecting a preset applied its params to
+whatever engine was selected (`llama.cpp`, `beellama.cpp` and `seppia` have no `incompatible_params`,
+so no warning); switching the engine afterwards left the preset label stale. Earlier dense/MoE
+measurements launched the intended binary directly, so they never exercised that UI pairing.
+
+**Static audit of all 22 presets against the installed engines' own `--help`** (current builds:
+llama.cpp b13531, beellama v0.5.2-cuda-13.5, ik_llama 15dddc6, seppia v0.8.1-cuda-13.4 with
+`serve --help`, ESE v2.7.0):
+- 19 presets: every flag present in the intended engine's help.
+- seppia's 2 presets: flags (`--quant`, `--embed-host`, `--ctx`, `--vram-budget`, `--drafter`,
+  sampling flags) are all in `seppia serve --help`; top-level `seppia --help` only lists commands
+  (false missing in the first pass).
+- **1 genuinely broken legacy preset:** `Gemma4 no-mmap` passes `--no-mmap`, which is rejected by
+  beellama v0.5.0/v0.5.2 and llama.cpp b13531 with `error: invalid argument: --no-mmap` (exit 1).
+  Fixed to the equivalent supported `--load-mode none`; engine = beellama.cpp. (Its desc is updated.)
+- This audit is static flag compatibility + mapping, not a fresh speed/quality run of all 22. The
+  historical measurements remain those in the earlier sections; current beellama v0.5.2/seppia
+  v0.8.1 were not re-benchmarked for every preset here. Note the user updated beellama/seppia
+  installs beyond the versions measured earlier (v0.5.0 / v0.6.4).
+
+**Engine bindings written into `launcher_presets.json` (`"engine": "<ENGINES id>"`):**
+- `llama.cpp` (9): Qwen3.6-27B, Agentic AI (legacy), Qwen3.8-27B (llama.cpp upstream),
+  Qwen3.6-35B-A3B (MoE cache), Gemma-4-26B-A4B (MoE cache), Inkling 2 Mini (MoE),
+  Qwen4-35B-A3B (MoE), Qwen4-35B-A3B (MoE non-thinking), Muse Glimmer 1.5 30B (Q4).
+- `beellama.cpp` (7): Gemma4 no-mmap (legacy, fixed flag), Qwen3.6-27B (Bee KVarN),
+  Qwen3.8-27B (Bee KVarN MTP), Qwen3.8-27B (Bee KVarN pure), Gemma4 (Bee q5_0 tail),
+  Qwen3.6-35B-A3B (Bee MoE), Gemma-4-26B-A4B (Bee MoE).
+- `seppia` (2): Qwen4-35B-A3B (seppia 256K), ... (seppia 256K non-thinking).
+- `ik_llama.cpp` (1): Qwen3.8-27B (ik_llama pure) fallback.
+- `ese.cpp` (3): Qwen3.8-27B (ESE trellis), Qwen3.8-27B (ESE trellis 96K), Muse Glimmer 1.5 30B (ESE).
+
+**Launcher behaviour:** `_on_preset_selected` now reads the preset's `engine`, switches the engine
+combo to it (which also selects the newest installed binary for that engine), then applies the
+preset's params/host/port; the preset label stays on that preset. A later manual engine change
+still resets params to engine defaults and clears the combo to `(none)`. `_save_preset` tags new or
+overwritten presets with the current engine id; `_preset_tooltip` shows the engine label.
+`_on_preset_selected` still has the old incompatible-flag warning path for untagged user presets.
+
+**Preview checkbox removed:** the old "Show preview" checkbox defaulted off and filtered out
+`prerelease` releases. For llama.cpp/beellama/seppia the usable builds are nightly releases with
+`prerelease: true` in GitHub's API, and the worker inspects only `releases[:10]`; with the box
+unchecked every usable build was skipped -> "No Windows CUDA builds found". So the checkbox was
+not a meaningful safety opt-in, just a required extra click every session. Removed the checkbox
+and the filter: every non-draft release with a recognised Windows build is listed, with a
+`[pre-release]` suffix on prerelease entries. Verified with an offscreen stub GitHub response
+containing only a `prerelease: true` b13531 release: the Updates dialog shows
+`b13531 cuda-13.5 ... [pre-release]` with no `preview_cb` attribute. Live GitHub verification at
+that moment hit the unauthenticated API rate limit (60 req/hr) after earlier release queries;
+the code path itself is independent of that. ESE still uses manual install (its releases are
+installers, not zips).
+
+## 32. Full launcher UI/logic audit and coherence refactor (2026-12-20)
+
+**Trigger:** user feedback that the launcher felt like a pile of unrelated, mutually contradictory
+options. Audit drove the real Qt window offscreen through first-run, preset selection, engine
+switch, custom-edit, warmup/log toggles, restart, version management, invalid input and a real Muse
+launch. Findings and fixes:
+
+**Logic bugs / contradictions found**
+1. **Two sources of truth for the engine.** `bin_entry` was an editable path field next to the
+   engine combo; switching engines rewrote it, but `binary_belongs_to_engine("")` is intentionally
+   permissive, so a blank binary (first run, fresh preset selection) was never auto-filled. Engine
+   switch also refreshed the versions list *before* rewriting the binary, so the active-version
+   marker could point at nothing. Fixed: `_ensure_engine_binary()` fills the newest installed binary
+   for the engine on startup/preset selection/engine switch; versions list refreshes after the
+   binary; the active row is selected; `bin_entry` is read-only with an explicit `Override…` button;
+   Use selected is disabled when the active version is already selected.
+2. **Stale config overwrites.** `self.cfg` was loaded once at startup and not updated after launch.
+   `_toggle_log_save`, `_save_warmup_cfg`, `_on_engine_changed`, `_use_version` then saved
+   `{**self.cfg, ...}` / `self.cfg`, writing back old model/params/binary and undoing a launch's
+   saved selection. Fixed: `_persist_ui_state(**extra)` always merges the current UI state onto a
+   **fresh `load_config()`** and refreshes `self.cfg`; used by launch, close, engine switch, preset
+   select, Use version, Save log, warmup, host/port commit. Engine + its defaults are persisted
+   together, never an engine with another engine's old params.
+3. **Preset label could lie.** Editing params kept the preset name; after restart the combo showed
+   `(none)` even when the restored params were exactly a preset. Fixed: programmatic fills go
+   through `_set_params_text`; any user edit that differs from the active preset clears the combo to
+   `(none)` with a "Custom parameters" tooltip; `Engine defaults` button resets; `preset` is saved
+   and restored only on an exact engine+params match (plus exact-match recovery for older configs
+   without the field).
+4. **Duplicate actions.** `Check Updates` and `Download` both called `_check_updates()` (the latter
+   via `_download_version`). Removed the Download button and dead alias; the single button reads
+   `Check updates…` (or `Install info…` on manual-install ESE).
+5. **Command preview was wrong for non-llama.cpp engines** (always `llama-server … -m …`), and a
+   huge command block dominated the window. Preview is now built by the same engine argv builder
+   used by launch (seppia shows `serve <model> --port N`), secrets redacted, selectable text, and
+   hidden by default behind a `Show launch command` toggle in the Log & diagnostics group.
+6. **Library used stale config in `_open_library`** (`self.cfg` captured at startup); now loads a
+   fresh config for the dialog and after it.
+
+**UX restructure (one flow, numbered sections):** `1 Model` → `2 Preset` → `3 Engine & installed
+versions` → `4 Launch parameters` → `5 Server & launch` → `6 Log & diagnostics`.
+- Model row: path + `Recent ▾` / `Browse…` / `Library…`.
+- Preset row: combo + labelled `Save…` / `Delete` (Delete disabled with no preset), hint that a
+  preset sets engine+params+port; tooltip now lists engine and model family.
+- Engine group: combo, installed versions list (active row selected), `Check updates…` / `Use
+  selected` / `Delete selected`, read-only Binary + `Override…`.
+- Parameters group: raw params + `Fields…`, `Fit…`, `Context…`, `Paste`, `Engine defaults` on a
+  second row. Warmup is a subordinate single row; the prefix field is disabled unless checked.
+- Server group: Host/Port + a live `planLabel` summary + Start/Stop + status. Start is the primary
+  green action; destructive buttons are quiet red outlines instead of solid red blocks; the
+  unearned purple on Use was replaced.
+- Log group: Save-this-session checkbox + Show launch command toggle (preview hidden) + log view.
+- Window 860×920 default, min 860×740; geometry checked at min/default: no widget overflow, Start
+  visible, log view retains space.
+
+**Plan summary (`_update_plan_summary`) tells the truth in one line:** next step when no model;
+red for missing model file, invalid port, or refused non-loopback host without api_key; green
+`Ready: <model> · <engine> · preset/custom · host:port`; amber `Check pairing…` when the current
+model basename does not look like the preset's tuned family; while a process is alive it shows
+`Server active: <launched model> · <engine> · host:port — press Stop before changing configuration`,
+turning green once loaded, and returns to `Ready` after Stop. `model_hint` was added to 21 of 22
+presets (soft warning only, never blocks; `Agentic AI` is generic legacy and has no hint). Hints are
+preserved when overwriting a preset and shown in the tooltip.
+
+**Validation/sync:** invalid port is shown in the plan immediately on typing, not synced to clients
+on commit, and refused with an "Invalid port" dialog before any spawn. Host commit and port commit
+now both sync Hermes `local-llama.base_url` host+port and DSH (previously only port, and Hermes
+regex kept the old host); both persist. `_update_preview` still never adds api_key (secret never
+shown); the host-policy warning uses cfg's api_key.
+
+**Verification:** new permanent `scripts/test_ui_scenarios.py` (offscreen, scratch config and
+dummy model files) passes sections A–I: first-run defaults/next-step; preset selects engine+params+
+port and auto-picks binary; mismatched model family flagged; missing model flagged; editing params
+→ Custom then preset/Reset restores; warmup save does not clobber preset/model/engine; restart
+restores preset label, params, port, warmup; llama.cpp/beellama active-version marker matches
+binary; seppia preview uses serve syntax; invalid port flagged/refused with no spawn; manual binary
+override marks matching version active. `scripts/test_config_persistence.py` updated from old
+`{**self.cfg}` source pattern to the new `_persist_ui_state` invariant. Extended temporary E2E
+(removed after run) verified host/port sync on scratch Hermes, log toggle persistence, and a real
+Muse launch through the rebuilt UI: ready in 5.1–5.4 s, `/health` + `READY`, measured VRAM record
+saved (15062–15074 MB across launches), Stop → Start enabled/Stop disabled → plan Ready.
+
+**Still open (not silently claimed fixed):** (a) non-loopback host needs `api_key` in
+`launcher_config.json`; there is no UI field for it — plan warns and launch refuses; (b) controls
+stay editable while a server is active (plan explains the active config; changes apply next
+launch) — could be locked in a later pass; (c) legacy presets remain in the same combo (marked
+LEGACY in tooltip), could gain a "Show legacy" filter; (d) presets do not pin engine versions —
+newest installed is auto-chosen, while historical numbers were measured on older beellama/seppia;
+(e) UI scenarios + flag audit are not a re-benchmark of all 22 presets.
+
+## 33. Launcher.bat regression after the UI refactor (2026-12-20, fixed)
+
+**Symptom:** user double-clicking `Launcher.bat` (which runs `start /b pythonw launcher.py`) reported
+a system security/SmartScreen block after the UI changes. `Launcher.bat`, `Launcher.vbs`, `pythonw.exe`
+(PSF-signed 3.12.10) and the repo files were unchanged, had no Zone.Identifier/MOTW stream, and no
+SmartScreen/Defender event was logged. Running the real entry point via `cmd /c Launcher.bat` printed
+the actual failure on stderr: `NameError: name '_install_excepthooks' is not defined` at `main()`.
+So the launcher died before creating its window — a regression from the UI audit refactor, not a
+policy change. (The SmartScreen wording may be a separate Windows reputation prompt; the code crash
+was real and is fixed.)
+
+**Cause:** the one-off method-replacement script (`_refactor_methods.py`, deleted after use) replaced
+`_load_saved_state` using a regex that looked for the next `    def ` at class indent. The next real
+definition was the module-level `def _install_excepthooks():` at column 0, so the regex skipped it
+and bounded at the nested `    def report(...)` INSIDE it. The replacement therefore deleted the
+module-level `def _install_excepthooks():` line + docstring, leaving `report`/`sys.excepthook`
+assignment adrift inside the class/after `_load_saved_state`. Unit tests only imported `launcher` and
+instantiated `LLMLauncher` directly, so none noticed that `main()` was broken.
+
+**Fix:** restored `def _install_excepthooks():` + its docstring at module level directly before the
+nested `def report`. AST top-level functions again include `_install_excepthooks` and `main`;
+`python -m py_compile` OK. Verified the actual launcher entry: `cmd /c Launcher.bat` now starts one
+responsive `pythonw.exe` with window title `EngineBay — LLM Launcher`; stderr contains only the
+normal `job tree: active` line; test instance stopped afterwards. (One earlier probe only watched
+`Get-CimInstance Win32_Process` and missed the process; `Get-Process pythonw` + `MainWindowTitle`
+confirmed it.)
+
+**Regression guard:** `scripts/test_ui_scenarios.py` now AST-checks that `_install_excepthooks` and
+`main` exist at module level and that `main` calls `_install_excepthooks()` before boot. Lesson:
+always smoke-test the real entry point after bulk method surgery; importing a class is not enough.
+
+## 34. Muse ESE working-memory failure + Stop hang + stale-record VRAM guard (2026-12-20)
+
+**Symptom:** after the UI refactor, a real launcher launch of Muse Glimmer 1.5 30B (ESE preset) answered a
+request only with `Failed to allocate working memory for decoding`; Stop froze the window for seconds.
+The earlier `53.56/54.14 t/s, QA 26/26, needle 3/3` result in §26 was real but measured with the old
+preset at the very edge of VRAM, so it did not predict reliability.
+
+**Root cause (reproduced with the old params `-b 1024 -ub 256 -ctk q8_0 -ctv q4_0`):**
+- Engine login: model weights CUDA0 14225.66 MiB (token_embd 721.42 MiB moved to CUDA_Host by `-ot`),
+  KV 425.76 MiB, CUDA0 compute buffer 401.12 MiB, plus runtime overhead. After load only
+  ~230-330 MB free were left (user's `vram_records` entry: **15290 MB** footprint; my earlier good run:
+  15060-15074 MB — ~216 MB more headroom was the whole difference).
+- On decode: `ggml_backend_cuda_graph_compute: CUDA pool allocation rejected (capture=1)` ->
+  `llama_decode: failed to decode, ret = -2` -> `ERR process_batch_tokens ... error="Failed to allocate
+  working memory for decoding."` -> HTTP 500 with exactly that message. Reproduced on the first
+  "write a paragraph (~220 words), max_tokens 256" request; a short READY request could sometimes pass.
+- **Why earlier checks missed it:** they were run in a lighter desktop VRAM state (extra ~200 MB free);
+  the preset also violated our own rule "never rely on <~600 MB free after load". QA/needle passed under
+  the lucky state; the claim was not robust. This is recorded as a testing failure, not a model defect.
+- **Stop hang:** ESE logs `slot is processing task` (matched the busy detector) but releases with
+  `slot released`/`all slots are idle` (not the old `release:` marker), so `_server_busy` stayed True
+  after the first request and every Stop waited the full 20 s drain **on the GUI thread**; taskkill was
+  also run synchronously. Seppia busy markers were likewise not recognized. Logs showed
+  `Stop: taskkill unavailable - terminated the launcher's own process` after the freeze.
+
+**Fixes**
+- **New Muse ESE preset (gated):** `-b 512 -ub 64 -ctk q4_0 -ctv q4_0 --cache-type-k-swa f16
+  --cache-type-v-swa f16 --swa-compress --spec-type ngram-mod -ot "^token_embd\.weight=CPU"` (sampling
+  unchanged). Compute buffer 100.28 MiB (auto-shrinks further under pressure, e.g. 25.07 MiB seen at
+  low headroom), KV 321.75 MiB. Measured after-load free: **672-726 MB** in clean runs; 606-682 in
+  launcher runs; even with a CUDA 100 MB hog (baseline free 15036 -> after-load free 262 MB) the server
+  loaded and both READY and paragraph requests returned HTTP 200 (reasoning consumed the 256-token
+  paragraph budget, so content was empty but generation succeeded). Speed: benchmark samples
+  `[37.03, 38.6, 85.79, 62.32]` median **50.46 t/s** with ngram-mod hits (plain decode ~36-39 t/s);
+  slower than the edge config's best runs, but it actually decodes. QA 26/26 (math 10/10, code 6/6,
+  mcq 10/10), deterministic identical at temp 0, 0 loops; needle 3/3 at 64K (11,532 prompt tokens, 15.1 s,
+  766 t/s prefill). Offloading `output.weight` to CPU as well was tested and rejected: it inflated the
+  compute buffer to 772 MiB, raised shared memory to ~1.6 GiB and dropped decode to 15-19 t/s.
+- **Live config** updated to the new Muse ESE preset.
+- **Non-blocking Stop:** `_read_output` busy markers now cover `slot is processing task` /
+  `slot released` / `all slots are idle` and seppia `start id=` / `request id=... reuse=...`. `_stop_server`
+  sets `Stopping…`, disables Stop, starts `_terminate_process` in a daemon worker (drain only if truly busy,
+  shell-free `taskkill /F /T /PID`, immediate direct `proc.kill()` fallback, then wait). `_on_process_exit`
+  closes the log and logs `Server stopped`. `closeEvent` kills the child directly. Measured in the real
+  launcher E2E: `_stop_server()` returned in **2 ms**, process exited **0.34 s** later, VRAM back to
+  ~15480 MB free. Scenario J pins that Stop returns <0.5 s while a fake busy process is draining and
+  the UI/status recover on exit.
+- **Stale VRAM record guard:** `_vram_need_mb` previously treated a record with the same engine/model/ctx
+  as measured even when its stored `params` were the old heavy preset; that could pop the red blocking
+  VRAM dialog for the new lighter config, and it blocked my offscreen E2E on a hidden modal
+  (`QMessageBox.exec()`), which looked like a hang. Records whose stored params differ now fall back to
+  an unmeasured estimate (warn, never block); a matching successful launch overwrites the record. After
+  the new-preset launcher E2E the record is **14862 MB** with params `-b 512 -ub 64 -ctk q4_0 ...`.
+- **Launcher E2E with new preset:** ready in 5.3 s, after-load free 606 MB, short READY request HTTP 200
+  `READY`, paragraph request HTTP 200 (256 tokens all spent in reasoning; reasoning_content non-empty),
+  Russian free-form request HTTP 200 with content; after requests free 509 MB. The test's only FAIL was
+  asserting non-empty `content` for the paragraph while the model spent the budget on reasoning —
+  a test expectation issue, not an HTTP/decode failure.
+
+**Lesson:** a preset is not validated by one green run at the edge of VRAM. Gate at the *lowest*
+plausible free-VRAM state, use the 600 MB headroom rule for dense presets, and prefer a configuration
+that survives an explicit memory-hog stress test over a marginally faster one that fails on a busy desktop.
+
+## 35. UI v2: light theme, five sections, progressive disclosure, real command viewer (2026-12-21)
+
+User feedback on the §32 redesign: ugly primitive black-on-black palette, dim blue/red text, cryptic
+buttons ("Install info", Fields, Fit, Context, Paste), unclear preset editing, tiny unreadable command
+preview. The §32 layout was rejected. Rebuilt the main window (still PyQt6):
+
+- **Theme:** `DARK_STYLESHEET` is now a light high-contrast theme: `#f3f4f6` canvas, white rounded
+  cards with `#e2e8f0` borders, Segoe UI text `#0f172a/#334155/#64748b`, white inputs with `#cbd5e1`
+  borders and blue focus, blue Browse, green Start, red Stop outlined danger actions, amber/red/green
+  tinted status pill and plan banner. Monospace only for log/raw flags. No black buttons/fields.
+- **Five sections:** Header ("EngineBay" + subtitle) → 1 Model → 2 Preset & engine → 3 Launch settings →
+  4 Server & launch → 5 Log. Engine versions/update/binary controls and raw launch params/warmup are
+  collapsed behind explicit expandable buttons (`Versions & updates ▾`, `Show advanced launch
+  parameters ▾`), keeping the primary flow compact (default window 980×880).
+- **Labels:** update button is always `Check for updates…` (manual ESE explains instructions in the
+  dialog; old `Install info…` rename removed). Advanced buttons renamed to `Edit as form…`,
+  `Context & VRAM…`, `VRAM fit planner…`, `Paste flags`, `Reset to engine defaults`, with a hint that
+  raw edits turn the preset Custom. Preset card hint explains: select preset → adjust settings →
+  `Save as preset…` with the same name to update it; Save/Delete stay next to the preset selector.
+- **Command viewer:** inline preview label and Show checkbox removed. `View launch command…` opens a
+  resizable 860×280 dialog with a read-only wrapped `QPlainTextEdit` (full ~586-char command visible,
+  selectable) and Copy/Close buttons. Trigger logic still builds the real engine argv and redacts keys.
+- Verified offscreen: 22-preset scenario suite ALL OK (including new labels, collapsed panels, command
+  text, non-blocking Stop); engine/preset/library/smoke/config-persistence/no-live-writes tests green;
+  geometry no overflow at 900×760, 980×820, 1100×880 and with both advanced panels open.
+
+## 36. UI v3: flat two-column workspace, no accordions, Doctor visible (2026-12-21)
+
+Second user rejection: v2 colours were better, but `Versions & updates ▾` and `Show advanced launch
+parameters ▾` were useless extra clicks; opened panels were squeezed/overflowed at default size;
+`Paste flags` duplicated right-click paste; expanded window could not fit 3440×1440 monitor. User
+pointed to `IDEAS.md`, the earlier studies of Corrallama, LlamaForge, Llama-Windows, Quartermaster,
+llama-launcher and LlamaServerLauncherAvalonia, and to the better-layout skill.
+
+**Research re-read before rebuilding:** `scripts/_research_repos/IDEAS.md` §G (launcher UX harvest:
+Corrallama's navigation sections + per-section help + "will it fit" line under fields; LlamaForge's
+Lite/Advanced + grouped/searchable flags and model-centric rows; Quartermaster's no-flag defaults +
+explicit flag layer; Llama-Windows context picker; llama-launcher point-and-click forms);
+`BACKLOG.md` §2 (F1–F10, including F2 doctor which until now was CLI-only and therefore "invisible");
+`better-layout/grouping-and-alignment.md` + `spacing-and-adaptivity.md` (space groups, 2× gap
+rhythm, order by importance, do not overload entry point, progressive disclosure via detail views
+not height-changing accordions, controls sized by labels). Online web_search was unavailable (401)
+and the Hermes bridge searches were cancelled before results; this pass relies on the saved local
+copies of the six projects' docs/READMEs from the earlier research, not on a fresh online fetch.
+
+**Implemented v3:**
+- Removed all accordions (`Versions & updates ▾`, `Show advanced launch parameters ▾`) and all
+  expander-only panels. Removed `Paste flags` button and `_paste_params` method (right-click paste
+  already works).
+- **Fixed two-column layout, all controls visible immediately:** left column `Model`, `Preset`,
+  `Launch parameters`, `Log`; right column `Engine & versions`, `Server & launch`. No numbered
+  accordion steps; header subtitle states the goal. Window default 1180×880, min 1180×720; measured
+  geometry: log view 151 px at default, Start at right card, no widget overflow at 1040×720 /
+  1180×880 / 1400×1000; content height fits 1440 monitor with margin.
+- Right card always shows engine combo, installed versions list, `Check for updates…` (blue primary
+  secondary button), `Use selected`, `Delete selected`, executable path and `Choose executable…`.
+  One click to check updates again, as before the v2 experiment.
+- Left parameters card always shows raw flags field + `Edit as form…`, `Context & VRAM…`,
+  `VRAM fit planner…`, `Reset defaults`, and the warmup checkbox/prefix row. Preset card explains
+  editing: select preset → adjust settings → `Save as preset…` with same name.
+- **Doctor is now visible:** `Run doctor…` in the Log card opens a 900×560 dialog that runs
+  `scripts/doctor.py` (read-only, no model start) and shows the full report in a wrapped read-only
+  `QPlainTextEdit`, with `Run again` / `Close`. Verified report 1534 chars, `[OK] config/engine/...`.
+- `View launch command…` remains a real dialog (860×280, wrapped, selectable, Copy).
+- Light high-contrast theme retained.
+
+Tests: `test_ui_scenarios.py` updated to assert parameters/versions/update button are directly
+visible (no accordion) and doctor/command buttons present; ALL OK including Stop section. Geometry
+and Doctor/command dialogs verified offscreen. Regression suite (engine argv, preset desc, library
+e2e, launcher smoke, config persistence, no-live-writes) green. Still uncommitted.
+
+## 37. Runtime honesty, Doctor encoding fix, Save-button placement, backlog accounting (2026-12-21)
+
+**Doctor crash (user report):** `Run doctor…` showed a Python traceback ending in
+`UnicodeEncodeError: 'charmap' codec can't encode characters` at doctor.py's `─` section header.
+Cause: the GUI was launched from `Launcher.bat`/`Launcher.vbs` with bare `pythonw` from PATH →
+`D:\Works\Python\pythonw.exe` (system Python 3.12.10), whose piped stdout uses cp1251. Fix:
+(a) doctor.py call `_stream.reconfigure(errors="replace")` for stdout/stderr and ASCII section
+rules `-- section ---`, JSON ASCII-safe; (b) launcher invokes doctor with
+`PYTHONIOENCODING=utf-8`, `PYTHONUTF8=1` and decodes UTF-8; dialog now shows 1534-char report with
+zero traceback (verified with both system Python 3 and venv).
+
+**System Python vs venv vs standalone:** the project was never a self-contained executable.
+`Launcher.bat`/`Launcher.vbs` called bare `pythonw` (system PATH), `setup-deps.bat` pip-installs
+`requirements.txt` into system Python, and `scripts/package_release.py` builds a zip of git-tracked
+files only (engines download on demand; no Python, no `.venv` bundled). `.venv` was used by our
+tests/agent commands, so user-visible runs silently used a different interpreter/dependency set.
+`Launcher.bat` and `Launcher.vbs` now prefer `.venv\Scripts\pythonw.exe` when present and only
+fall back to PATH `pythonw`. Verified Launcher.bat starts `.venv\Scripts\pythonw.exe` →
+responsive EngineBay window (stderr only normal `job tree: active`). **A download-and-run standalone
+release is still NOT delivered** — that needs a bundled build (PyInstaller/Nuitka one-folder) or a
+shipped embeddable Python; package_release.py does not do that yet. This is an open delivery gap,
+not something to claim as done.
+
+**UI corrections from the same user report:** `Save as preset…` moved out of the preset-list card
+(which only lists names/applies presets) into the Launch parameters card, with explicit hint that
+it saves current engine + parameters + port; Preset card hint now redirects there. The two planner
+buttons renamed to user language: `Choose context size…` (was Context & VRAM…) and `Plan GPU/RAM
+placement…` (was VRAM fit planner…), with a hint in the card explaining both operate on the current
+model/engine/flags, only rewrite Launch parameters, and need Save as preset… to persist.
+
+**Backlog/IDEAS honest state (user asked why only a broken doctor appeared from all promised ideas):**
+`BACKLOG.md` "DONE" meant a backend/CLI feature existed, not that it was a coherent user-facing
+workflow. Current truth:
+- F1 prefix warmup — in GUI, works for llama.cpp-family only.
+- F2 doctor — CLI since Dec 14; GUI dialog now works; it was invisible before v3 and broken in v3 until
+  this §.
+- F3 context picker — dialog exists (Choose context size…), engine/model-aware only via measured
+  records/slopes; not a live verdict on the main screen; not linked to F4.
+- F4 fit planner — dialog exists (Plan GPU/RAM placement…); GGUF-layout based; meaningful for MoE
+  ncmoe/batch; dense models/seppia only get "no expert split" notes; not a full live VRAM planner.
+- F5 LRU — only eviction offers for launcher-started servers via launcher_pool; not a full
+  memory-bounded multi-model serving/tray manager.
+- F6 fields — 18 modelled fields in FieldsDialog; unmodelled flags preserved, not editable in form;
+  not a searchable 200+ flag editor.
+- F7 autotuner — CLI only (`scripts/autotune.py`), not in GUI; gate is QA+determinism, not PPL.
+- F8 D3DKMT — rejected; PDH+DXGI shared/committed only.
+- F9 — host guardrail only; no API-key field in GUI (config only).
+- F10 — HF cache in Library done.
+- IDEAS L1/L2/L3 architecture-priced KV, expert-byte ncmoe and compute/vision budget remain
+  CANDIDATE; L4 partial (F3); L5 not full; L6 partial; L7 CLI; L8 rejected; L9 rejected; L10 done;
+  L11 open. Do not describe the backlog as fully delivered.
+Tests after these fixes: ui scenarios, engine argv, preset desc, launcher smoke, config persistence,
+library e2e — exit 0; direct system-python doctor exit 0. Still uncommitted.
+
+## 38. UI rollback to original dark launcher (2026-12-21, user decision)
+
+User judged all experimental interfaces ugly and asked to roll back the interface to the initial
+variant before today's edits. Restored `launcher.py`'s original `_build_ui` (Model, llama-server,
+Host/Port/warmup, Preset, Launch Parameters, Engine/versions, Command preview, Log, Start/Stop),
+original dark `DARK_STYLESHEET`, original `_update_preview` (preview_label), original dark
+`_set_status` (with `stopping` branch) and original window geometry (820×850, min 700×500) from
+HEAD `26e016f`. All 2026-12-21 redesigned widgets/dialogs/buttons are no longer in the active UI;
+experimental launcher copy, preset copy and `test_ui_scenarios.py` were backed up under `%TEMP%`
+(`enginebay_experimental_ui_backup_*`) and the test removed from the repo. Restored original
+`scripts/test_preset_desc.py`; current engine-argv/config-persistence tests still pass.
+
+**Functional fixes retained** (not interface): Muse-safe ESE preset/live config and `-b 512 -ub 64
+-ctk q4_0`, preset engine auto-switch + clearing/custom labels + persistence helpers
+(`_persist_ui_state`, `_ensure_engine_binary`, `_set_params_text`), async Stop with correct
+busy markers, stale-VRAM-record params check, host/port client sync, doctor cp1251/UTF-8 fix,
+and `Launcher.bat`/`Launcher.vbs` preferring `.venv\Scripts\pythonw.exe`. Restored original UI
+still references `_paste_params` and `_download_version`; both handlers were re-added so it boots.
+Verified: `Launcher.bat` starts responsive `EngineBay — LLM Launcher` via venv; test_preset_desc,
+test_engine_argv, test_config_persistence, test_launcher_smoke, test_library_e2e, test_health_timer
+all exit 0; doctor via system Python exit 0. Still uncommitted.
+
+## 39. Original dark UI kept; Show preview removed; Doctor button added (2026-12-21)
+
+After the rollback the user asked to keep the original dark UI (it fits and is understood) and make
+only two changes: remove the useless `Show preview` checkbox (Check Updates already fetches all
+non-draft releases incl. pre-nightly; the checkbox was not wired and update preview cannot work
+without showing versions) and add a **Doctor** button. Implemented:
+- `_build_ui` no longer creates `preview_cb`; no `preview_cb`/`Show preview` code remains (only a
+  historical comment in `_check_updates`).
+- `Doctor` button (objectName `browseBtn`, blue) added to the original Start/Stop/Save log/status
+  utilities row, opens `_show_doctor_dialog` (820×560 dark dialog, same `doctor.py` report, run
+  again/close; verified 1534 chars, no traceback). Original dark stylesheet gained a
+  `QPlainTextEdit` rule so the report is dark/readable; dialog margins/spacing use original compact
+  10/6px values. No new panels/tabs/accordions/redesign.
+
+**Measured comparison with my rejected two-column variant:**
+- Original dark UI: default **820×850**, minimum 700×500; single vertical stack of full-width
+  800px groups; 10/6px outer margins, 4px stack spacing, 36px icon buttons, 90px params box,
+  80px version list; at 820×850 log view 70px, 0 overlaps/0 out-of-window; Doctor+Start/Stop/
+  Save log/status fit in one row.
+- My v3 two-column variant: default **1180×1000**, minimum 1180×940 (area +69% vs original);
+  each column only 562px at default because equal split; extra hint paragraphs and larger
+  margins/spacings/theme padding caused wrapping and taller cards (e.g. Launch parameters group
+  grew to ~286-330px, Engine & versions to 344px), and at heights 880-920 rows even overlapped
+  until window was raised to 940+. Original fits because it is dense, uses full-width rows,
+  reuses small colored/icon buttons and has no explanatory prose; my variant added chrome and
+  reduced available row width, then compensated by enlarging the window. Lesson recorded: do not
+  mistake two-column layout for density; preserve an existing compact design language and change
+  only what was asked.
+Tests: preset desc, engine argv, config persistence, launcher smoke, library e2e, health timer all
+exit 0; doctor system-python exit 0. Still uncommitted.
+
+## 40. gguf-guillotine — candidate research tool, parked (2026-12-27)
+
+Reviewed https://github.com/disneyyensid6-cmyk/gguf-guillotine at commit `850b517` (repo created
+2026-12-26; MIT; 16★, 1 fork, one open issue; no tests/CI/releases at review). It slices MoE
+experts directly from GGUF v3 without re-quantization, with a patched `llama.cpp` router-telemetry
+scanner and domain-weighted REAP selection; bundled calibration is Qwen4-only.
+
+Read-only checks on our files (no slice written): Qwen4-35B-A3B Q4_K_M `--inspect` → qwen4exp,
+41 MoE layers, 256 experts, top-8, 36.08 GB (MoE 20.11, non-MoE 15.96 incl. PLE 14.09);
+`--keep 160 --dry-run` auto-loaded the bundled Qwen4 map, projected **28.54 GB (−7.54 GB)**,
+retained 88.70% router mass, dropped 68.02% anti-mass, norms in 8.60 s. Gemma-4-26B-A4B heretic
+Q4_K_M and Inkling-2-Mini Q4_0/Q8_0 also inspect cleanly (gemma4 30L×128E; inkling2_loop
+24L×128E) but need their own calibration (`--keep 64 --dry-run` on Gemma refuses without `--mri`).
+Risks: “zero-loss” = no re-quant only; calibration auto-loads by geometry only and covers 40/41
+layers; `--out` is opened `wb` without overwrite/source protection; quality exam is 10 tasks and
+needle only ~4K; derived copy is outside Rule 0. Video/author claims: 160E on 2060S 8 GB +21%
+(51→62 t/s), 10/10 but Arabic/Chinese/Thai gone; 128E code 3/5; 64E 0/5; Engram-drop breaks
+speech; 4-bit 160E beats full 2-bit IQ2_XS. Current Q4 seppia baseline is 68.11 t/s at 256K with
+~1 GB free and QA 26/26+needle 3/3, so no urgent memory pressure; a plausible future experiment
+(if needed) is Q4 160E freeing ~7.5 GB for longer context, not Q6. **Parked**; full note and
+re-check plan in `scripts/_research_repos/GGUF_GUILLOTINE.md`; review around 2026-12-29/30.
+No launcher code/preset changes.
+
+## 41. PolyStrata tested on our models (2026-12-27)
+
+Installed PolyStrata `v0.2.20-poly.18` (`strata-poly`) in DSH temp with no stock model downloads;
+used copies of our Qwen4 Q4_K_M, Gemma4-26B-A4B heretic Q4_K_M and Inkling-2-Mini Q4_0/Q8_0.
+All three load in place via strata-poly (Rule 0 passes), at 64K context, on RTX 4070 Ti SUPER 16GB.
+Six-sample medians at **64K only**: **Qwen4 103.28 t/s**, Gemma4 99.90 t/s, Inkling 96.51 t/s. These are not comparable with the saved seppia/llama.cpp baselines at 128K/256K/96K; equal-context, equal-flags runs are still required before any cross-engine speed claim. QA high-reasoning
+with sufficient budget: Qwen4 26/26, Gemma4 25/26 (factorial miss), Inkling 26/26. Needle 3/3 for
+all at 28,250 / 27,364 / 32,640 tokens. Qwen4 tool call correct. Qwen4 (and Inkling) failed the
+temp-0 determinism check; Gemma4 was deterministic. **Follow-up on Qwen4 at higher context (same
+file):** 128K loaded in 23.4 s and 256K in 18.5 s, needle 3/3 at 56,474 / 112,922 tokens, free VRAM
+1210/1115 MB. The six-sample 104.13/101.66 t/s numbers in that follow-up used short prompts with a
+high `--max-context` cap; they are NOT filled long-context speed. **Actual filled ~112,940-token
+prompt at 256K:** PolyStrata decode 70.5 t/s (predicted 3.545 s / 250 tok), prefill 53.08 s; seppia
+v0.6.4 on the same file/prompt decode 67.8 t/s (log 3.686 s / 250 tok), prefill 53.24 s → only ~4%
+decode difference, prefill equal. The earlier "104.13 vs 70.56 / 101.66 vs 68.11" cross-engine
+comparison is withdrawn. QA remained 64K-only; determinism at temp 0 still fails for Qwen4/Inkling.
+Details, setup quirks and gates in
+`scripts/_research_repos/POLYSTRATA.md` and `IDEAS.md` §I. Not integrated into the launcher.
+
+## 42. Upstream re-check 2026-12-29: guillotine warning, PolyStrata release still poly.18
+
+- **gguf-guillotine:** README warning dated 29 Dec: Qwen4 160E v2 remains experimental; they
+  reproduced incoherent replies and negation errors (e.g. order 600₽ vs «not less than 500₽»);
+  original 256E recommended, V2 weights unchanged. Issue #3 reports 160E 3/4-bit much worse than
+  original 2/3-bit on a simple riddle, looping while originals solve it; issue #1 slight regressions.
+  Decision to defer was correct; no further GPU testing; mark GS1 parked.
+- **PolyStrata:** latest release still 0.2.20-poly.18 (tested build). main ahead with Dec 28–29
+  bundles: opt-in sm_89 grouped Q8 prefill, CUDA Flash-Decode/K-quant MoE prefill, Win8G/WDDM,
+  Metal k256 T=0 determinism, qwen4_same_prefix reverted in serve fixes, etc. Not in our release;
+  mostly opt-in/Apple/Metal; no evidence of Windows-CUDA Qwen4 determinism fix. Pin release/wait for
+  next release; do not treat moving main as tested. Our test results stand for poly.18 only.

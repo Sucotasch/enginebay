@@ -93,6 +93,36 @@ coding/agentic benchmarks (SWEBench Pro v2 Hard 77.9 vs 73.8, DeepSWE 48.2 vs 42
 - **Hermes + DeepSeek Harness sync** — auto-registers the running server as a local provider in both
   `~/.hermes/config.yaml` and the DSH profile (`~/.dsh/profiles/*/cordis.patch.yml` on DSH NEXT;
   `~/.dsh/settings.yaml` on older layouts), keeping the port in sync when you change it
+  - **Decensor (experimental, optional)** — a default-off Decensor checkbox in the Engine row for
+    freeweights-patched llama.cpp builds only; same GGUF in place, runtime strength 0-1 (default
+    0.85), one confirmation per session, no decensor_on persistence, hidden for stock/other engines.
+    See [FREEWEIGHTS_PLAN.md](scripts/_research_repos/FREEWEIGHTS_PLAN.md),
+    [FREEWEIGHTS_PHASE0.md](scripts/_research_repos/FREEWEIGHTS_PHASE0.md) and
+    [FREEWEIGHTS_MUSE.md](scripts/_research_repos/FREEWEIGHTS_MUSE.md).
+
+### Engine candidate under test: PolyStrata
+
+[`scripts/_research_repos/POLYSTRATA.md`](scripts/_research_repos/POLYSTRATA.md) records the
+2026-12-27 test of [PolyStrata](https://github.com/simplexai-labs/PolyStrata)'s `strata-poly`
+on our Qwen4 / Gemma4 / Inkling GGUFs. It reads standard GGUF in place (Rule 0 passes); at 64K
+our three files ran at 96–103 t/s six-sample medians. Qwen4 was also tested at 128K/256K (loads,
+needle 3/3); with a *filled* ~112,940-token prompt at 256K it decodes 70.5 t/s vs seppia 67.8 t/s
+(~4%, prefill equal). The earlier 101–104 t/s "equal-context" numbers were short prompts at a high
+capacity cap, not long-context speed. Not integrated: determinism (Qwen4/Inkling at temp 0) and
+broader QA gates remain. No standard models were downloaded.
+
+### Research tool (experimental, parked): gguf-guillotine
+
+Not part of the launcher yet. [`scripts/_research_repos/GGUF_GUILLOTINE.md`](scripts/_research_repos/GGUF_GUILLOTINE.md)
+records a parked investigation of [gguf-guillotine](https://github.com/disneyyensid6-cmyk/gguf-guillotine),
+a GGUF v3 MoE expert slicer (no re-quantization; Qwen4 calibration bundled, other architectures
+need their own). Our read-only checks: Qwen4 Q4_K_M `--keep 160` projects 28.54 GB (−7.54 GB from
+36.08 GB); Gemma-4-26B and Inkling inspect but need calibration. This produces a derived model
+(outside Rule 0 for normal presets); no output was written. Re-check upstream ~2026-12-29/30.
+
+**2026-12-29:** upstream now warns Qwen4 160E v2 is still experimental and reproduced
+incoherent/negation errors; issue #3 reports worse quality than original quantizations. Stay parked;
+do not use 160E V2.
 
 ### The VRAM-edge law (MoE offload, measured)
 
